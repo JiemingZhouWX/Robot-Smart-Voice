@@ -1,0 +1,14 @@
+# ── ELF3(精灵三) 串口设备固定命名 ─────────────────────────────────
+# 注意：头部屏与电池 BMS 都是 CH343(1a86:55d3)，必须按 USB 序列号区分，
+#       否则先枚举的一方会抢到 ttyBAT，导致 bxi_bms 误开头部屏的串口。
+#   USB 3-2  SN 5B5F093867 = 头部屏 ESP32-S3  (115200)
+#   USB 3-8  SN 5CE5106830 = 电池 BMS         (9600)
+
+KERNEL=="ttyUSB*", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", MODE:="0660", SYMLINK+="ttyIMU"
+
+KERNEL=="ttyACM*", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", ATTRS{serial}=="5B5F093867", GROUP:="dialout", MODE:="0666", SYMLINK+="ttyHEAD"
+KERNEL=="ttyACM*", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", ATTRS{serial}=="5CE5106830", GROUP:="dialout", MODE:="0666", SYMLINK+="ttyBAT"
+
+ACTION=="add", SUBSYSTEM=="input", KERNEL=="js*", ATTRS{id/vendor}=="20d6", ATTRS{name}=="*Battle Dragon*", ATTRS{capabilities/abs}=="30627", MODE:="0660", RUN+="/usr/local/bin/bxi-battle-dragon-link add %k"
+ACTION=="change", SUBSYSTEM=="input", KERNEL=="js*", ATTRS{id/vendor}=="20d6", ATTRS{name}=="*Battle Dragon*", ATTRS{capabilities/abs}=="30627", MODE:="0660", RUN+="/usr/local/bin/bxi-battle-dragon-link add %k"
+ACTION=="remove", SUBSYSTEM=="input", KERNEL=="js*", RUN+="/usr/local/bin/bxi-battle-dragon-link remove %k"

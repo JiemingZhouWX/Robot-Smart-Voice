@@ -1,0 +1,9 @@
+fastapi>=0.110
+uvicorn[standard]>=0.27
+websockets>=13
+numpy>=1.24
+sherpa-onnx>=1.10
+sentencepiece>=0.1.99
+pypinyin>=0.51
+paramiko>=3.4
+httpx>=0.27

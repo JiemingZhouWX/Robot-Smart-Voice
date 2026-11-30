@@ -1,0 +1,997 @@
+/* 实时语音控制台 · 启动器
+   组件层参考 shadcn/ui：统一 4px 栅格、发丝描边 + 极小投影、单一焦点环、
+   分级圆角（小控件 10px / 卡片 14px / 弹窗 18px），只有主 CTA 用胶囊。
+   动效参考 Motion：入场用带轻微回弹的 spring 曲线、子元素错峰淡入、
+   按压缩放、hover 位移 1px，弹窗进出都有对称的开合动画。
+   约束：#plate-*、#lamp-*、#steps li.done/.on、#btn-copy.copied 等 launcher.js 依赖的 id/类名不变。 */
+
+:root {
+  /* —— 纸面与墨色 —— */
+  --paper: #fbfaf7;
+  --paper-2: #f6f5f0;
+  --card: #ffffff;
+  --ink: #16161f;
+  --ink-2: #33333f;
+  --muted: #6c6e80;
+  --faint: #9a9cac;
+  --line: #e9e6de;
+  --line-2: #dcd9cf;
+  --field: #e2ded4;
+
+  /* —— 强调与语义 —— */
+  --accent: #5266eb;
+  --accent-2: #4053d6;
+  --accent-3: #33419f;
+  --accent-tint: #eef0fd;
+  --ok: #12735a;
+  --ok-tint: #e9f4ef;
+  --warn: #9a6209;
+  --warn-tint: #fbf1e0;
+  --danger: #bd4128;
+  --danger-tint: #fbece8;
+
+  /* —— 圆角阶梯 —— */
+  --r-sm: 8px;
+  --r: 10px;
+  --r-lg: 14px;
+  --r-xl: 18px;
+
+  /* —— 阴影阶梯（shadcn 的 xs/sm/md/lg） —— */
+  --shadow-xs: 0 1px 2px rgba(22, 22, 31, 0.05);
+  --shadow-sm: 0 1px 3px rgba(22, 22, 31, 0.06), 0 1px 2px rgba(22, 22, 31, 0.04);
+  --shadow-md: 0 6px 18px -10px rgba(22, 22, 31, 0.22), 0 2px 6px -3px rgba(22, 22, 31, 0.06);
+  --shadow-lg: 0 26px 60px -34px rgba(22, 22, 31, 0.42), 0 8px 20px -14px rgba(22, 22, 31, 0.12);
+
+  --ring: rgba(82, 102, 235, 0.42);
+
+  --display: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --text-font: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --mono: "Cascadia Mono", "Consolas", "Segoe UI", "Microsoft YaHei UI", monospace;
+
+  /* Motion 的曲线：expo-out 收尾、spring 给入场一点回弹 */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --spring: cubic-bezier(0.34, 1.28, 0.64, 1);
+  --spring-soft: cubic-bezier(0.22, 1.12, 0.36, 1);
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body { height: 100%; }
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--text-font);
+  font-size: 13.5px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow-x: hidden;
+}
+
+::selection { background: rgba(82, 102, 235, 0.16); }
+
+.mono { font-family: var(--mono); font-size: 0.94em; }
+.hint { color: var(--faint); font-size: 11.5px; line-height: 1.6; }
+b { font-weight: 600; }
+h1, h2 { margin: 0; font-family: var(--display); color: var(--ink); }
+p { margin: 0; }
+
+/* ---------------- 背景：极慢漂移的双色光晕 ---------------- */
+.backdrop {
+  position: fixed;
+  inset: -12%;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(680px 380px at 50% 2%, rgba(82, 102, 235, 0.085), transparent 70%),
+    radial-gradient(520px 340px at 6% 96%, rgba(18, 115, 90, 0.045), transparent 72%);
+  animation: drift 26s var(--ease-in-out) infinite alternate;
+}
+@keyframes drift {
+  from { transform: translate3d(0, 0, 0) scale(1); }
+  to { transform: translate3d(0, -2.2%, 0) scale(1.04); }
+}
+
+/* ---------------- 页面骨架 ---------------- */
+.page {
+  position: relative;
+  z-index: 1;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.site-head {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  height: 62px;
+  padding: 0 30px;
+  background: rgba(255, 255, 255, 0.82);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  backdrop-filter: blur(14px) saturate(1.4);
+  border-bottom: 1px solid var(--line);
+  animation: headIn 0.55s var(--ease-out) both;
+}
+@keyframes headIn {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: none; }
+}
+
+.brand { display: inline-flex; align-items: center; gap: 10px; min-width: 0; }
+
+.brand-mark {
+  width: 31px;
+  height: 31px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r);
+  background: linear-gradient(180deg, #f4f6ff, var(--accent-tint));
+  border: 1px solid rgba(82, 102, 235, 0.2);
+  box-shadow: inset 0 1px 0 #fff, 0 1px 2px rgba(82, 102, 235, 0.1);
+}
+.brand-mark svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+}
+
+.brand-name { font-size: 14.5px; font-weight: 600; letter-spacing: -0.015em; white-space: nowrap; }
+.head-meta {
+  font-size: 9.5px;
+  letter-spacing: 0.16em;
+  color: var(--faint);
+  white-space: nowrap;
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper);
+}
+
+.stage {
+  flex: 1;
+  width: 100%;
+  max-width: 468px;
+  margin: 0 auto;
+  padding: 38px 24px 24px;
+}
+
+/* ---------------- 层级面包屑（shadcn breadcrumb） ---------------- */
+.crumbs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 30px;
+  font-size: 11.5px;
+  color: var(--faint);
+  animation: riseIn 0.55s var(--ease-out) 0.04s both;
+}
+.crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 2px;
+  white-space: nowrap;
+  transition: color 0.25s var(--ease-out);
+}
+.crumb i {
+  font-style: normal;
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.05em;
+  color: #b6b8c6;
+  transition: color 0.25s var(--ease-out);
+}
+.crumb.on { color: var(--ink); font-weight: 600; }
+.crumb.on i { color: var(--accent); }
+.crumb-sep {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  fill: none;
+  stroke: #c8c6bc;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.crumb-line { flex: 1; height: 1px; margin-left: 6px; background: linear-gradient(90deg, var(--line-2), transparent); }
+
+/* ---------------- 面板 + 入场编排（Motion 的 stagger） ---------------- */
+.panel { display: block; }
+
+.panel.is-in > * { animation: enterUp 0.52s var(--spring-soft) both; animation-delay: calc(var(--i, 0) * 45ms); }
+
+@keyframes enterUp {
+  from { opacity: 0; transform: translateY(10px) scale(0.994); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes riseIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+.panel-head { display: flex; flex-direction: column; gap: 7px; }
+
+h1 {
+  font-size: clamp(26px, 4.4vw, 30px);
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.14;
+}
+
+.sub {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.sub .dot { color: #c9c6bc; }
+.sub b { color: var(--ink-2); font-weight: 600; }
+
+/* ---------------- 状态徽标（shadcn Badge outline） ---------------- */
+.status-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  margin-top: 18px;
+  padding: 0 11px 0 9px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: var(--card);
+  box-shadow: var(--shadow-xs);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 0.3s var(--ease-out), border-color 0.3s var(--ease-out), color 0.3s var(--ease-out);
+}
+.status-row.bump { animation: bump 0.4s var(--spring); }
+@keyframes bump {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.035); }
+  100% { transform: scale(1); }
+}
+
+.lamp {
+  position: relative;
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: #c6c4ba;
+  transition: background 0.3s, box-shadow 0.3s;
+}
+/* 运行中：扩散的静默光环，替代闪烁 */
+.lamp.on::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--ok);
+  animation: ping 2.4s var(--ease-out) infinite;
+}
+@keyframes ping {
+  0% { transform: scale(1); opacity: 0.5; }
+  70%, 100% { transform: scale(3.4); opacity: 0; }
+}
+.lamp.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(18, 115, 90, 0.13); }
+.lamp.busy { background: var(--warn); box-shadow: 0 0 0 3px rgba(154, 98, 9, 0.14); animation: breathe 1.4s var(--ease-in-out) infinite; }
+.lamp.bad { background: var(--danger); box-shadow: 0 0 0 3px rgba(189, 65, 40, 0.14); }
+@keyframes breathe { 50% { opacity: 0.35; } }
+
+body[data-phase="running"] .status-row { background: var(--ok-tint); border-color: rgba(18, 115, 90, 0.22); color: var(--ok); }
+body[data-phase="starting"] .status-row { background: var(--warn-tint); border-color: rgba(154, 98, 9, 0.22); color: var(--warn); }
+body[data-phase="failed"] .status-row { background: var(--danger-tint); border-color: rgba(189, 65, 40, 0.22); color: var(--danger); }
+
+/* ---------------- 主 CTA ---------------- */
+.cta { margin-top: 22px; }
+
+.ignite {
+  position: relative;
+  width: 100%;
+  height: 56px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 0 22px;
+  border: 1px solid var(--accent-2);
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-family: var(--text-font);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.005em;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  will-change: transform;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.19),
+    0 1px 2px rgba(22, 22, 31, 0.08),
+    0 16px 30px -20px rgba(64, 83, 214, 0.95);
+  transition:
+    background-color 0.2s var(--ease-out),
+    border-color 0.2s var(--ease-out),
+    transform 0.24s var(--spring),
+    box-shadow 0.24s var(--ease-out);
+}
+.ignite:hover {
+  background: var(--accent-2);
+  border-color: var(--accent-3);
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 2px 4px rgba(22, 22, 31, 0.1),
+    0 20px 34px -20px rgba(64, 83, 214, 1);
+}
+.ignite:active { transform: translateY(0) scale(0.985); }
+.ignite:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+.ignite:disabled { cursor: progress; opacity: 0.7; transform: none; }
+
+.glyph {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.glyph-stop { display: none; }
+
+.ignite-spin {
+  display: none;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  opacity: 0.9;
+  animation: spin 0.72s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+body[data-phase="starting"] .ignite .glyph { display: none; }
+body[data-phase="starting"] .ignite-spin { display: block; }
+
+/* 运行中：同一颗按钮变成停止键。红调压住即可，主操作留给下面的「打开控制台」 */
+body[data-phase="running"] .ignite {
+  background: var(--danger-tint);
+  border-color: rgba(189, 65, 40, 0.3);
+  color: var(--danger);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), var(--shadow-xs);
+}
+body[data-phase="running"] .ignite:hover {
+  background: #f8ded8;
+  border-color: rgba(189, 65, 40, 0.5);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), var(--shadow-sm);
+}
+body[data-phase="running"] .glyph-run { display: none; }
+body[data-phase="running"] .glyph-stop { display: block; }
+
+body[data-phase="failed"] .ignite {
+  background: var(--warn-tint);
+  border-color: rgba(154, 98, 9, 0.3);
+  color: var(--warn);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), var(--shadow-xs);
+}
+body[data-phase="failed"] .ignite:hover { background: #f8e9d2; border-color: rgba(154, 98, 9, 0.5); }
+
+.ignite-hint {
+  margin: 11px 0 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--faint);
+  text-align: center;
+  animation: riseIn 0.3s var(--ease-out) both;
+}
+
+/* ---------------- 运行中的次级入口 ---------------- */
+.next-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 18px;
+  animation: riseIn 0.4s var(--spring-soft) both;
+}
+
+.next-actions .btn.open {
+  width: 100%;
+  height: 48px;
+  gap: 9px;
+  font-size: 13.5px;
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent-2);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 12px 26px -20px rgba(64, 83, 214, 0.95);
+}
+.next-actions .btn.open:hover {
+  background: var(--accent-2);
+  border-color: var(--accent-3);
+  color: #fff;
+  transform: translateY(-1px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 16px 28px -20px rgba(64, 83, 214, 1);
+}
+
+.arrow {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.26s var(--spring);
+}
+.next-actions .btn:hover .arrow { transform: translateX(3px); }
+
+/* 查看访问令牌：与控制台的「返回启动器查看访问令牌」同款 ——
+   整行白底描边、居中文案，不再是一条若有若无的灰字。 */
+.next-actions .btn.token {
+  width: 100%;
+  height: 44px;
+  gap: 9px;
+  border-color: var(--line-2);
+  background: var(--card);
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+.next-actions .btn.token:hover {
+  border-color: rgba(82, 102, 235, 0.45);
+  background: var(--accent-tint);
+  color: var(--accent-2);
+}
+.next-actions .btn.token:active { transform: scale(0.985); }
+.next-actions .btn.token .ico-key {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* ---------------- 提示条（shadcn Alert，warn） ---------------- */
+.notice {
+  margin: 16px 0 0;
+  padding: 10px 13px;
+  border: 1px solid rgba(154, 98, 9, 0.22);
+  border-radius: var(--r);
+  background: var(--warn-tint);
+  color: #8a5709;
+  font-size: 11.5px;
+  line-height: 1.65;
+  animation: riseIn 0.28s var(--ease-out) both;
+}
+
+/* ---------------- 步骤清单（卡片化的有序列表） ---------------- */
+.steps {
+  margin: 24px 0 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--card);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+}
+.steps li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--faint);
+  transition: color 0.3s var(--ease-out), background-color 0.3s var(--ease-out);
+}
+.steps li:last-child { border-bottom: 0; }
+.steps li i {
+  flex: none;
+  width: 18px;
+  font-style: normal;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: #bab8ae;
+  transition: color 0.3s var(--ease-out);
+}
+.steps li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.steps li .mark {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid var(--line-2);
+  background: transparent;
+  display: grid;
+  place-items: center;
+  font-style: normal;
+  transition: background-color 0.3s var(--ease-out), border-color 0.3s var(--ease-out), box-shadow 0.3s var(--ease-out);
+}
+
+.steps li.done { color: var(--ink-2); background: rgba(18, 115, 90, 0.025); }
+.steps li.done i { color: var(--ok); }
+.steps li.done .mark {
+  background: var(--ok);
+  border-color: var(--ok);
+  animation: pop 0.4s var(--spring);
+}
+.steps li.done .mark::after { content: "✓"; font-size: 9.5px; color: #fff; line-height: 1; }
+@keyframes pop {
+  0% { transform: scale(0.6); }
+  60% { transform: scale(1.16); }
+  100% { transform: scale(1); }
+}
+
+.steps li.on { color: var(--ink); background: rgba(154, 98, 9, 0.04); }
+.steps li.on i { color: var(--warn); }
+.steps li.on .mark { border-color: var(--warn); box-shadow: 0 0 0 3px rgba(154, 98, 9, 0.13); animation: breathe 1.4s var(--ease-in-out) infinite; }
+
+/* ---------------- 错误区（shadcn Alert，destructive） ---------------- */
+.errbox {
+  margin-top: 16px;
+  border: 1px solid rgba(189, 65, 40, 0.22);
+  border-radius: var(--r-lg);
+  background: var(--danger-tint);
+  overflow: hidden;
+  animation: riseIn 0.34s var(--spring-soft) both;
+}
+.errbox-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 14px 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--danger);
+}
+.errbox-ico {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.errbox-count {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(189, 65, 40, 0.12);
+  font-size: 9.5px;
+  line-height: 16px;
+  letter-spacing: 0.05em;
+}
+.errbox-msg { margin: 0; padding: 6px 14px 0; font-size: 11.5px; line-height: 1.6; color: #9e3a26; }
+.errbox pre {
+  margin: 8px 10px 0;
+  padding: 9px 10px;
+  max-height: 144px;
+  overflow: auto;
+  border-radius: var(--r-sm);
+  background: rgba(255, 255, 255, 0.62);
+  border: 1px solid rgba(189, 65, 40, 0.13);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.7;
+  color: #8f3520;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.errbox-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px 12px;
+}
+.errbox-foot .hint { color: #a97566; }
+.errbox-foot .link { color: var(--danger); text-decoration-color: rgba(189, 65, 40, 0.3); }
+.errbox-foot .link:hover { color: #9e3a26; text-decoration-color: #9e3a26; }
+
+/* ---------------- 退出启动器（页脚幽灵按钮） ---------------- */
+.plate-exit { display: flex; justify-content: flex-end; margin-top: 16px; }
+
+.quit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--faint);
+  font-family: var(--text-font);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: color 0.18s var(--ease-out), background-color 0.18s var(--ease-out), border-color 0.18s var(--ease-out);
+}
+.quit svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+}
+.quit:hover { color: var(--danger); background: var(--danger-tint); border-color: rgba(189, 65, 40, 0.18); }
+.quit:focus-visible { outline: 2px solid rgba(189, 65, 40, 0.4); outline-offset: 2px; }
+
+/* ---------------- 访问令牌 ---------------- */
+.field { display: flex; flex-direction: column; gap: 7px; margin-top: 20px; }
+.field-label { color: var(--muted); font-size: 11.5px; font-weight: 500; }
+
+.token-row {
+  display: flex;
+  align-items: stretch;
+  height: 50px;
+  border: 1px solid var(--field);
+  border-radius: var(--r);
+  background: var(--card);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+  transition: border-color 0.18s var(--ease-out), box-shadow 0.18s var(--ease-out);
+}
+.token-row:hover { border-color: #cfcbc0; }
+.token-row:focus-within {
+  border-color: rgba(82, 102, 235, 0.45);
+  box-shadow: 0 0 0 3px rgba(82, 102, 235, 0.13);
+}
+
+.token {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: block;
+  padding: 0 13px;
+  line-height: 48px;
+  font-family: var(--mono);
+  font-size: clamp(11.5px, 2.6vw, 13px);
+  letter-spacing: 0.04em;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  outline: none;
+  user-select: all;
+  cursor: pointer;
+}
+.token:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; border-radius: 4px; }
+.token.revealed { cursor: text; }
+
+.copy {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 7px;
+  padding: 0 13px;
+  border: 1px solid rgba(82, 102, 235, 0.16);
+  border-radius: var(--r-sm);
+  background: var(--accent-tint);
+  color: var(--accent-2);
+  font-family: var(--text-font);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.18s var(--ease-out), color 0.18s var(--ease-out), border-color 0.18s var(--ease-out), transform 0.2s var(--spring);
+}
+.copy:hover { background: #e2e6fc; border-color: rgba(82, 102, 235, 0.3); }
+.copy:active { transform: scale(0.96); }
+.copy:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.copy svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.copy .ico-check { display: none; }
+.copy.copied { background: var(--ok); border-color: var(--ok); color: #fff; }
+.copy.copied .ico-copy { display: none; }
+.copy.copied .ico-check { display: block; animation: pop 0.42s var(--spring); }
+
+.token-note {
+  margin: 9px 0 0;
+  color: var(--faint);
+  font-size: 11.5px;
+  line-height: 1.7;
+  transition: color 0.2s;
+}
+.token-note.warn { color: var(--warn); }
+
+.token-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 22px; }
+/* 打开控制台：令牌页的主按钮，复制完令牌一步进登录页，不再绕回一级菜单 */
+.token-actions .btn.open {
+  width: 100%;
+  height: 44px;
+  gap: 9px;
+  font-size: 13px;
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent-2);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 12px 26px -20px rgba(64, 83, 214, 0.95);
+}
+.token-actions .btn.open:hover {
+  background: var(--accent-2);
+  border-color: var(--accent-3);
+  color: #fff;
+  transform: translateY(-1px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 16px 28px -20px rgba(64, 83, 214, 1);
+}
+.token-actions .btn.open .arrow {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.26s var(--spring);
+}
+.token-actions .btn.open:hover .arrow { transform: translateX(3px); }
+/* 返回启动器：跟控制台登录页那枚返回键同一套 —— 胶囊、白底描边、靠左，
+   不再整行拉满。图标也换成那边的「列表 + 箭头」，两处看着是同一种东西。
+   挪到分隔线下方，占原来那行页脚的位置。 */
+.token-exit {
+  display: flex;
+  margin-top: 26px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.token-exit .btn.back {
+  width: auto;
+  height: 34px;
+  padding: 0 14px;
+  gap: 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--card);
+  border-color: var(--line-2);
+  color: var(--ink-2);
+  box-shadow: var(--shadow-xs);
+}
+.token-exit .btn.back:hover {
+  border-color: rgba(82, 102, 235, 0.45);
+  background: var(--accent-tint);
+  color: var(--accent-2);
+}
+.token-exit .btn.back .ico-back {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.24s var(--spring);
+}
+.token-exit .btn.back:hover .ico-back { transform: translateX(-3px); }
+
+/* ---------------- 按钮（shadcn 变体：outline / ghost / destructive） ---------------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 42px;
+  padding: 0 18px;
+  flex: 0 0 auto;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r);
+  background: var(--card);
+  color: var(--ink-2);
+  font-family: var(--text-font);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: var(--shadow-xs);
+  transition: background-color 0.16s var(--ease-out), border-color 0.16s var(--ease-out), color 0.16s var(--ease-out), transform 0.2s var(--spring), box-shadow 0.16s var(--ease-out);
+}
+.btn:hover { background: #fdfcfa; border-color: #cfcbc0; color: var(--ink); }
+.btn:active { transform: scale(0.985); }
+.btn:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+
+.btn.flat { background: transparent; border-color: var(--line-2); color: var(--muted); box-shadow: none; }
+.btn.flat:hover { background: var(--card); color: var(--ink); border-color: #cfcbc0; }
+
+.btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 10px 22px -16px rgba(189, 65, 40, 0.9); }
+.btn.danger:hover { background: #a83a25; border-color: #a83a25; color: #fff; }
+
+.btn:disabled { opacity: 0.45; cursor: not-allowed; box-shadow: none; }
+.btn:disabled:active { transform: none; }
+
+.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-2);
+  font-family: var(--text-font);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: rgba(51, 51, 63, 0.22);
+  cursor: pointer;
+  transition: color 0.16s, text-decoration-color 0.16s;
+}
+.link:hover { color: var(--accent); text-decoration-color: var(--accent); }
+.link:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; border-radius: 3px; }
+
+/* ---------------- 页脚 ---------------- */
+.stage-foot {
+  width: 100%;
+  max-width: 468px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 6px 24px 26px;
+  color: var(--faint);
+  font-size: 10.5px;
+}
+.stage-foot .sep { font-style: normal; margin: 0 6px; opacity: 0.7; }
+.stage-foot .ver { letter-spacing: 0.06em; }
+
+/* ---------------- 退出确认弹窗（shadcn Dialog + Motion 开合） ---------------- */
+.quit-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(22, 22, 31, 0.34);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+.quit-mask.is-open { animation: overlayIn 0.2s var(--ease-out) both; }
+.quit-mask.is-closing { animation: overlayOut 0.16s var(--ease-in-out) both; }
+@keyframes overlayIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes overlayOut { from { opacity: 1; } to { opacity: 0; } }
+
+.quit-box {
+  position: relative;
+  width: min(420px, 100%);
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xl);
+  background: var(--card);
+  box-shadow: var(--shadow-lg);
+}
+.quit-mask.is-open .quit-box { animation: dialogIn 0.36s var(--spring) both; }
+.quit-mask.is-closing .quit-box { animation: dialogOut 0.16s var(--ease-in-out) both; }
+@keyframes dialogIn {
+  from { opacity: 0; transform: translateY(12px) scale(0.965); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes dialogOut {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(6px) scale(0.985); }
+}
+
+.quit-x {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+  transition: background-color 0.16s, color 0.16s;
+}
+.quit-x svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+.quit-x:hover { background: var(--paper-2); color: var(--ink); }
+.quit-x:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+
+.quit-eyebrow {
+  display: block;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.quit-box h2 { margin: 9px 0 14px; font-size: 19px; letter-spacing: -0.025em; }
+
+.quit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.quit-list li { display: flex; gap: 8px; }
+.quit-list li::before { content: "—"; flex: none; color: #c9c6bc; }
+/* 确认问句单独一行，和上面的事实陈述分开 —— 弹窗只留「现在是什么情况」
+   和「确认关不关」，不再罗列"页面会断开""下次怎么打开"这类背景说明。 */
+.quit-ask {
+  margin: 12px 0 0;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.quit-err {
+  margin: 14px 0 0;
+  padding: 9px 12px;
+  border: 1px solid rgba(189, 65, 40, 0.22);
+  border-radius: var(--r);
+  background: var(--danger-tint);
+  color: #9e3a26;
+  font-size: 11.5px;
+  line-height: 1.6;
+  animation: riseIn 0.24s var(--ease-out) both;
+}
+
+.quit-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+.quit-done {
+  margin: 16px 0 0;
+  padding: 10px 12px;
+  border: 1px solid rgba(18, 115, 90, 0.22);
+  border-radius: var(--r);
+  background: var(--ok-tint);
+  color: var(--ok);
+  font-size: 12px;
+  animation: riseIn 0.3s var(--ease-out) both;
+}
+
+/* ---------------- 响应式 ---------------- */
+@media (max-width: 520px) {
+  .site-head { height: 56px; padding: 0 18px; }
+  .stage { padding: 26px 18px 18px; }
+  .stage-foot { padding: 6px 18px 22px; }
+  .crumbs { margin-bottom: 22px; }
+  .ignite { height: 52px; font-size: 14.5px; }
+  h1 { font-size: 25px; }
+  .copy span { display: none; }
+  .copy { padding: 0 11px; }
+  .steps li { padding: 10px 12px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .backdrop { transform: none; }
+}

@@ -1,0 +1,15 @@
+# 统一换行符：源码 LF，Windows 批处理 CRLF
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sh  text eol=lf
+*.py  text eol=lf
+
+# 二进制文件不做换行转换
+*.exe   binary
+*.whl   binary
+*.onnx  binary
+*.wav   binary
+*.mp3   binary
+*.pcm   binary

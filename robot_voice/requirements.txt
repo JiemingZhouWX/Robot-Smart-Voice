@@ -1,0 +1,4 @@
+# 机器人端运行依赖（Ubuntu 22.04 / Python 3.10.12，系统 python3）
+# 只依赖 websockets；版本与 elf3-119 实测一致，vendor/ 里有 cp310 与 py3 两种 wheel，
+# 一键配置机器人时由控制台离线补装，机器人不需要联网。
+websockets==16.1.1
