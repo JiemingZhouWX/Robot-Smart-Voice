@@ -1,0 +1,14 @@
+{
+	admin off
+	persist_config off
+	skip_install_trust
+	auto_https disable_redirects
+	storage file_system {
+		root "{$ELF3_TLS_DIR:./data/tls}"
+	}
+}
+
+https://{$ELF3_TLS_NAME:elf3-console.local}:{$ELF3_TLS_PORT:8443} {
+	tls internal
+	reverse_proxy 127.0.0.1:{$ELF3_CONSOLE_PORT:8770}
+}

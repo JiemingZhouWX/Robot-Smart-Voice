@@ -11,9 +11,11 @@ env/
 .coverage
 htmlcov/
 
-# ---- 运行时生成：令牌、API Key、SSH 密码、TLS 私钥、日志、曲库缓存 ----
+# ---- 运行时生成：配置、令牌、API Key、SSH 密码、TLS 私钥、日志、曲库缓存 ----
+# 只保留安装器自检需要的 Caddyfile 模板，其余首次运行时生成。
 voice_console/data/*
-!voice_console/data/.gitkeep
+!voice_console/data/caddy/
+!voice_console/data/caddy/Caddyfile
 runtime/
 *.log
 
@@ -21,7 +23,8 @@ runtime/
 dist/
 build/
 *.zip
-installer/miniconda/
+installer/miniconda/*
+!installer/miniconda/README.md
 
 # ---- 编辑器 / 系统 ----
 .vscode/

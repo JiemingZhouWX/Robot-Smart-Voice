@@ -1,41 +1,4 @@
-"""音乐库：曲目存储、点歌意图、曲目匹配、解码成机器人能播的 PCM。
-
-这一层只做"文件与文本"，不碰网络、不碰 WebSocket，方便直接跑离线自检。
-
-────────────────────────────────────────────────────────────────────────
-一、目录与索引
-    data/music/            默认存放原文件（可在界面上改到任意磁盘目录）
-    data/music.json        曲目索引（歌名 / 歌手 / 时长 / 大小 / 播放次数）
-    data/music_cache/      解码后的 24 kHz 单声道 PCM，首播之后秒开
-
-    改存储目录时会把已有文件一起搬过去（move），索引里只存相对文件名，
-    所以换目录不需要重建索引。
-    配置里项目内目录存相对路径（data/music），界面显示与解析一律用绝对路径
-    ——打包后固定落在 <包根>/voice_console/data/music。
-
-二、文件格式支持范围
-    可上传：.wav .mp3 .flac .ogg .m4a .aac .opus（单个 ≤ 40 MB）
-    上传时就解码一次做校验：**解不开的文件直接拒收**，不会出现"列表里有、
-    点了放不出来"。解码优先用 ffmpeg（若装了），否则用 miniaudio 内置解码器，
-    最后对 .wav 还有标准库兜底。统一转成 24 kHz / 单声道 / 16 bit
-    —— 和机器人扬声器通路（aplay S16_LE 24k）完全一致，机器人端不需要改。
-
-三、曲目匹配规则（按顺序打分，取最高分）
-    1. 归一化：去空白标点、全角转半角、大小写、常见繁体转简体；
-    2. 命中字段：歌名 > 歌手 > 文件名（不再有"别名"，
-       文件名里"歌名 - 歌手"拆开的那两段仍然照旧参与匹配）；
-    3. 完全相同 → 1.0；包含关系 → 0.78 + 0.20×长度比；否则 → 0.86×相似度，
-       并取"字符二元组重合度"的较大值；
-    4. 单字查询只认完全相同（避免"星"匹配到《小星星》《星空》一大片）；
-    5. 阈值 0.62：达到即命中；0.45~0.62 记为"接近但不确定"，仍按未命中处理，
-       走机器人自有音色演唱，并在日志里写清最接近的是哪首；
-    6. 前两名分差 < 0.04 时记一条"候选相近"日志，取分高的那首。
-
-四、点歌意图
-    "唱首歌 / 来一首小星星 / 点歌 / 给我唱个稻香 / 想听起风了 / 清唱一段"
-    都会被识别；"你会唱歌吗"这类疑问句走另一种处理（先答会，再问想听哪首）。
-    说"停 / 别唱了 / 关掉音乐"立即停止，不受二次确认约束。
-"""
+"""本地曲库、语音点歌和机器人播放用的 24 kHz PCM 缓存。"""
 
 from __future__ import annotations
 
@@ -60,7 +23,7 @@ CACHE_DIR = DATA_DIR / "music_cache"
 DEFAULT_DIR = "data/music"
 
 AUDIO_RATE = 24000                     # 机器人扬声器通路固定 24 kHz
-MAX_FILE_BYTES = 40 * 1024 * 1024      # 单文件上限 40 MB
+DEFAULT_UPLOAD_MB = 40
 
 ALLOWED_EXTS = (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus")
 FORMAT_LABEL = "WAV / MP3 / FLAC / OGG / M4A / AAC / OPUS"
@@ -84,26 +47,6 @@ def init(config: Any) -> None:
     global _cfg
     _cfg = config
     ensure_root()
-    _drop_legacy_aliases()
-
-
-def _drop_legacy_aliases() -> None:
-    """曲目不再有"别名"字段，老索引里的 aliases 一并清掉。
-
-    只做一次（有变化才落盘），之后列表、匹配、搜索都不再读它。
-    """
-    try:
-        with _lock:
-            index = _load_index()
-            changed = False
-            for track in index.get("tracks", []):
-                if "aliases" in track:
-                    track.pop("aliases", None)
-                    changed = True
-            if changed:
-                _save_index(index)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("清理旧别名失败（不影响使用）：%s", exc)
 
 
 def _conf(key: str, default: Any = None) -> Any:
@@ -111,14 +54,11 @@ def _conf(key: str, default: Any = None) -> Any:
         return default
     try:
         value = _cfg.get("music", key, default=default)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return default
     return default if value is None else value
 
 
-# ---------------------------------------------------------------------------
-# 目录
-# ---------------------------------------------------------------------------
 def _resolve(raw: str) -> Path:
     text = (raw or DEFAULT_DIR).strip().strip('"').strip("'")
     path = Path(os.path.expandvars(os.path.expanduser(text)))
@@ -140,10 +80,7 @@ def ensure_root() -> Path:
 
 
 def dir_config() -> str:
-    """配置里保存的形式：项目内部用相对路径，外部目录用绝对路径。
-
-    相对路径是为了整包拷贝：换电脑 / 换盘符后 data/music 仍然指到包内目录。
-    """
+    """返回可随项目搬迁的曲库路径。"""
     path = root_dir()
     try:
         return path.relative_to(BASE_DIR.resolve()).as_posix()
@@ -152,23 +89,12 @@ def dir_config() -> str:
 
 
 def dir_display() -> str:
-    """界面展示用：始终返回绝对路径。
-
-    以前项目内目录返回的是 "data/music"，现场既看不出文件真正落在哪，
-    也没法直接粘到资源管理器地址栏。展示与解析统一用绝对路径，
-    配置里存什么不受影响（见 dir_config）。
-    """
+    """返回可在资源管理器打开的曲库路径。"""
     return str(root_dir())
 
 
 def set_dir(raw: str, move: bool = True) -> dict[str, Any]:
-    """切换存储目录；已有曲目一并搬过去。失败时保持原目录不变。
-
-    搬移是"逐个 shutil.move + 改内存索引"，中途失败以前直接
-    raise，已经搬走的文件留在新目录、索引却没落盘（还指向旧文件名），
-    这些曲目就变成"文件缺失"，用户看不见也删不掉。
-    现在记录已搬列表，异常时**反向搬回**，索引不落盘 —— 目录与索引继续一致。
-    """
+    """逐个迁移曲目，失败时按相反顺序移回。"""
     text = (raw or "").strip()
     target = _resolve(text) if text else _resolve(DEFAULT_DIR)
 
@@ -226,12 +152,10 @@ def set_dir(raw: str, move: bool = True) -> dict[str, Any]:
             "moved": moved, "tracks": len(list_tracks())}
 
 
-# ---------------------------------------------------------------------------
 # 索引
-# ---------------------------------------------------------------------------
 def _load_index() -> dict[str, Any]:
     try:
-        data = json.loads(index_path().read_text(encoding="utf-8"))
+        data = json.loads(INDEX_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("tracks"), list):
             return data
     except (OSError, json.JSONDecodeError):
@@ -240,23 +164,15 @@ def _load_index() -> dict[str, Any]:
 
 
 def _save_index(index: dict[str, Any]) -> None:
-    path = index_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
+    INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = INDEX_PATH.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
-
-
-def index_path() -> Path:
-    """索引文件位置；默认 data/music.json，可用 music.index 覆盖（离线测试用）。"""
-    raw = str(_conf("index", "") or "").strip()
-    return _resolve(raw) if raw else INDEX_PATH
+    tmp.replace(INDEX_PATH)
 
 
 def _track_out(track: dict[str, Any]) -> dict[str, Any]:
     """补上派生字段给前端（文件是否还在、封面色调、时长文本）。"""
     item = dict(track)
-    item.pop("aliases", None)     # 别名已下线，老索引也不再往前端带
     path = root_dir() / str(track.get("file") or "")
     item["exists"] = path.exists()
     if item["exists"]:
@@ -317,9 +233,7 @@ def fmt_time(seconds: float) -> str:
     return f"{total // 60}:{total % 60:02d}"
 
 
-# ---------------------------------------------------------------------------
 # 文件名 / 元信息
-# ---------------------------------------------------------------------------
 _BRACKET = re.compile(r"[\[【（(][^\]】）)]{0,24}[\]】）)]")
 _LEADING_NO = re.compile(r"^\s*\d{1,3}\s*[.\-_、 ]\s*")
 
@@ -358,15 +272,13 @@ def _unique_name(folder: Path, name: str) -> str:
 
 
 def _guess_meta(filename: str) -> dict[str, Any]:
-    """从文件名猜歌名与歌手；没有"别名"这一层。"""
+    """从文件名猜歌名与歌手。"""
     stem = os.path.splitext(filename)[0]
     title, artist = _split_stem(stem)
     return {"title": title, "artist": artist}
 
 
-# ---------------------------------------------------------------------------
 # 上传 / 删除 / 编辑 / 扫描
-# ---------------------------------------------------------------------------
 def save_upload(raw_name: str, data: bytes) -> dict[str, Any]:
     """保存一个上传文件：校验格式 → 解码校验 → 落盘并进索引。"""
     if not data:
@@ -375,7 +287,7 @@ def save_upload(raw_name: str, data: bytes) -> dict[str, Any]:
     ext = os.path.splitext(name)[1].lower()
     if ext not in ALLOWED_EXTS:
         raise MusicError(f"不支持的格式 {ext or '（无扩展名）'}，只收 {FORMAT_LABEL}")
-    limit = int(float(_conf("max_upload_mb", 40) or 40) * 1024 * 1024)
+    limit = int(float(_conf("max_upload_mb", DEFAULT_UPLOAD_MB) or DEFAULT_UPLOAD_MB) * 1024 * 1024)
     if len(data) > limit:
         raise MusicError(f"文件 {len(data) / 1024 / 1024:.1f} MB，超过 {limit // 1024 // 1024} MB 上限")
 
@@ -391,7 +303,7 @@ def save_upload(raw_name: str, data: bytes) -> dict[str, Any]:
     except MusicError:
         tmp_path.unlink(missing_ok=True)
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         tmp_path.unlink(missing_ok=True)
         raise MusicError(f"解码失败（{exc}），可能是编码不受支持") from exc
 
@@ -428,12 +340,7 @@ def save_upload(raw_name: str, data: bytes) -> dict[str, Any]:
 
 
 def delete(track_id: str) -> dict[str, Any]:
-    """删除曲目：**先删文件、成功后再删索引**。
-
-    原顺序是先落盘索引、再 unlink，unlink 失败只 warn —— 文件成了孤儿：
-    索引里已经没有它，下次 scan 会把它当"新文件"重新导入，用户看到的是
-    "删了又回来"。现在文件删不掉就保留索引并报错，让用户知道是谁占着文件。
-    """
+    """先删除音频文件，避免下次扫描重新收录。"""
     with _lock:
         index = _load_index()
         track = next((t for t in index.get("tracks", []) if t.get("id") == track_id), None)
@@ -471,9 +378,6 @@ def update_track(track_id: str, patch: dict[str, Any]) -> dict[str, Any]:
                 track["title"] = title[:80]
         if "artist" in patch:
             track["artist"] = str(patch.get("artist") or "").strip()[:60]
-        # 别名已下线。老前端 / 旧脚本仍可能带 aliases 上来，
-        # 这里静默丢弃并顺手把索引里的旧字段清掉，不报错。
-        track.pop("aliases", None)
         _save_index(index)
         out = _track_out(track)
     log.info("曲目信息已更新：%s", out.get("title"))
@@ -504,10 +408,10 @@ def scan() -> dict[str, Any]:
         try:
             pcm = _decode_file(path)
             duration = len(pcm) / 2 / AUDIO_RATE
-            # stat 也放进 try。扫描过程中文件被删/被占用会抛 OSError，
-            # 以前在 try 外，整次扫描中断且已导入的部分不落盘。
+            # stat 也放进 try：扫描中文件被删或被占用会抛 OSError，
+            # 放在外面会让整次扫描中断，已导入的部分也不落盘。
             stat = path.stat()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             skipped.append({"file": path.name, "reason": str(exc)[:120]})
             continue
         track_id = "m" + uuid.uuid4().hex[:8]
@@ -547,9 +451,6 @@ def note_played(track_id: str) -> None:
         _save_index(index)
 
 
-# ---------------------------------------------------------------------------
-# 解码
-# ---------------------------------------------------------------------------
 def _ffmpeg() -> str | None:
     exe = shutil.which("ffmpeg")
     if exe:
@@ -622,7 +523,7 @@ def _decode_file(path: Path) -> bytes:
             errors.append(f"{decoder.__name__}: 空音频")
         except MusicError as exc:
             errors.append(str(exc))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             errors.append(f"{decoder.__name__}: {exc}")
     raise MusicError("；".join(errors)[:220] or "解码失败")
 
@@ -707,9 +608,7 @@ def clear_cache() -> dict[str, Any]:
     return {"removed": removed, "freed_mb": round(freed / 1024 / 1024, 1)}
 
 
-# ---------------------------------------------------------------------------
 # 匹配
-# ---------------------------------------------------------------------------
 _TRAD = str.maketrans({
     "愛": "爱", "夢": "梦", "時": "时", "們": "们", "這": "这", "個": "个",
     "說": "说", "聽": "听", "歲": "岁", "願": "愿", "記": "记", "憶": "忆",
@@ -783,11 +682,7 @@ def _threshold() -> float:
 
 
 def find(query: str) -> dict[str, Any]:
-    """在曲库里找最匹配的一首。
-
-    返回 {"track", "score", "how", "near", "candidates"}；
-    没到阈值时 track 为 None，near 里保留最接近的一首供日志说明。
-    """
+    """未达匹配阈值时，以 near 保留最接近的曲目。"""
     raw = str(query or "").strip()
     norm = normalize(raw)
     tracks = list_tracks()
@@ -844,9 +739,7 @@ def pick_default() -> dict[str, Any] | None:
     return tracks[0]
 
 
-# ---------------------------------------------------------------------------
 # 点歌意图
-# ---------------------------------------------------------------------------
 _CUE_WORDS = (
     "点歌", "来首歌", "来一首", "来一曲", "来一段", "来点", "放首歌", "放一首",
     "放一下", "放一遍", "放个", "放歌", "放点", "播放", "放段", "播一段", "播一首",
@@ -856,7 +749,7 @@ _CUE_BLOCK = ("合唱", "歌唱", "伴唱", "对唱", "跟唱", "唱片", "演�
               "播放器", "播放列表")
 
 # ── 陈述句闸门─────────────────────────────────────────────
-# 以前 `_has_cue` 的兜底是"只要出现 '唱' 且不含 _CUE_BLOCK 就算点歌"，于是
+# 不能只按"出现 '唱' 且不含 _CUE_BLOCK 就算点歌"兜底，否则
 #   '你唱得真好'  -> {'kind': 'sing', 'query': '你得真好'}
 #   '他唱歌很好听' -> {'kind': 'sing', ...} 且 preempt=True
 # 后果链：半句预判掐断模型 → 兜底用半句点歌 → 曲库必然不命中 → 注册虚拟曲目 →
@@ -879,12 +772,7 @@ _BARE_CUE = {"唱歌", "唱首歌", "唱个歌", "来一首", "来首歌", "点�
 
 
 def _intent_gate(compact: str, raw: str) -> bool:
-    """这句话是"要听歌"还是"在说唱歌这件事"。
-
-    返回 True 才允许当成点歌意图。强意图短语自带祈使结构（唱一首/来一首/想听…），
-    出现即成立；只有"唱歌 / 歌 / 唱"这类泛词时，必须带疑问或明确请求语气。
-    带评价词（唱得真好、很好听）且没有强意图短语的，一律不算。
-    """
+    """评价唱功的语句不能触发点歌。"""
     strong = any(word in compact for word in _STRONG_CUE)
     asked = (
         compact.endswith(("吗", "嘛", "么", "呢"))
@@ -960,11 +848,7 @@ def _strip_query(text: str) -> str:
 
 
 def detect_sing(text: str) -> dict[str, Any] | None:
-    """"唱首歌 / 来一首小星星 / 点歌 / 你会唱歌吗" → 意图字典或 None。
-
-    kind = "sing"（要听歌）/ "question"（在问会不会唱）
-    query = 歌名（可能为空，为空表示"随便来一首"）
-    """
+    """区分点歌与询问唱歌能力，空歌名表示没有指定曲目。"""
     raw = str(text or "").strip()
     if not raw:
         return None
@@ -994,20 +878,7 @@ def detect_sing(text: str) -> dict[str, Any] | None:
 
 
 def preempt_hint(text: str) -> bool:
-    """流式转写的**早期预判**：这句话已经能看出是在点歌了吗？
-
-    和 detect_sing 的区别：detect_sing 要等整句说完（final）才能定案，
-    那时候模型自己也听见了"唱一首恭喜发财"，带着 enable_music 会抢先唱两句，
-    我们再去打断——用户听到的就是"先回答、再突然打断成点歌播报"。
-    这里只做一件事：**半句就能确定是点歌**，好让上层提前压住模型的下行音频。
-
-    刻意比 detect_sing 严一点：
-      * 只认触发词，**不认"唱"单字**——半句里的"唱"可能是"他唱得真好"；
-      * **不认泛词"唱歌"**——"他唱歌很好听"半句就能被夸出来，
-        原来它在 _CUE_WORDS 里，会先掐断模型再假点歌；
-      * 命中 _CUE_BLOCK（合唱 / 演唱会 / 播放器 …）或评价词一律不算。
-    宁可漏判（最后还是会有一次打断），也不要因为半句话把正常回答掐掉。
-    """
+    """半句转写只认明确的点歌请求，以免提前打断普通对话。"""
     compact = normalize(text)
     if not compact:
         return False

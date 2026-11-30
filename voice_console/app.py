@@ -1,14 +1,4 @@
-"""实时语音控制台 —— 本机侧全部逻辑。
-
-数据流：
-    机器人麦克风 --WS(binary 16k PCM)--> 本机
-       ├─ 电平/波形  -> 浏览器（实时显示收到的语音）
-       ├─ 唤醒词引擎 -> 命中后开启模型会话
-       └─ 实时模型会话（豆包 / 通义）--WS--> 云端
-    云端回复音频 --24k PCM--> 本机 --WS(binary)--> 机器人扬声器
-
-安全边界：本进程只搬运音频与文字，不向机器人下发任何运动指令。
-"""
+"""ELF3 本机控制台连接浏览器、机器人音频和云端实时语音服务。"""
 
 from __future__ import annotations
 
@@ -19,8 +9,11 @@ import hmac
 import ipaddress
 import json
 import logging
+import os
 import queue as thread_queue
 import secrets
+import shlex
+import socket
 import subprocess
 import sys
 import threading
@@ -29,6 +22,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -58,38 +52,24 @@ STATIC_DIR = BASE_DIR / "static"
 ACTION_LOG = BASE_DIR / "data" / "actions.jsonl"
 MUSIC_LOG = BASE_DIR / "data" / "music.jsonl"
 
-CONSOLE_VERSION = "8.3"
+CONSOLE_VERSION = "1.0"
 
-# 启动器固定监听本机回环的这个端口（与 launcher.py 的 PORT 保持一致）。
-# 界面里只写 /launcher，由这里转发 —— 页面源码、悬浮提示里都不会出现
-# 回环地址和端口，换机器、换端口也不用改前端。
+# 浏览器从 /launcher 跳回本机启动器。
 LAUNCHER_PORT = 8771
 
-# 机器人扬声器通路固定 24 kHz（agent.py 的 aplay -r 24000）。
-# 欢迎语/提示音的时长计算统一走这个常量，不再手写 24000。
+# 机器人按 24 kHz 播放欢迎语和提示音。
 OUT_RATE = greeting_mod.AUDIO_RATE
 
-# 音乐播放期间的语音打断词：放歌/配乐时本地 KWS 持续听这些词，
-# 命中才停歌。词表特意避开歌词里常出现的字眼——"停"单字、"停下"这类
-# 很容易撞歌词；"停止/暂停/别唱了"在歌曲里几乎不会唱到。
-# 唯一来源搬到 actions.py，那边同时并进整句停止判定表，
-# 加词只改一处，不会再出现"音乐里能停、动作里停不了"。
+# 与动作模块共用停止词，避免把歌词里的单个“停”识别为口令。
 MUSIC_STOP_WORDS = action_policy.MUSIC_STOP_WORDS
 
-# 二次确认的**本地**确认词：确认窗口里不等云端口述，本地 KWS 直接判定。
-# 分两档，靠逐词 boosting 分数拉开灵敏度（见 wakeword.build_keywords_file）：
-#   一档 2.0 —— 语义唯一，旁人闲聊几乎不会说到，命中即认；
-#   二档 1.0 —— 同样是明确肯定，但"可以 / 好的 / 来吧"日常出现频率高，
-#               要多一点证据才响，收到的是"宁可多听一遍"。
-# 单字（好 / 行 / 对 / 嗯）**坚决不放**：环境里任何一声"嗯"都可能放动作，
-# 它们仍然只走云端语义判定（actions.is_confirm 认，只是慢）。
+# 日常应答词使用较低的识别权重，减少误触发。
 CONFIRM_KWS_WORDS = ("确认", "开始", "确定", "收到")
 CONFIRM_KWS_SOFT_WORDS = ("没问题", "可以", "好的", "执行", "来吧", "走起", "同意")
 CONFIRM_KWS_SCORES = {word: 1.0 for word in CONFIRM_KWS_SOFT_WORDS}
 CONFIRM_KWS_ALL = CONFIRM_KWS_WORDS + CONFIRM_KWS_SOFT_WORDS
 
-# 本地命中后先按住这么久，等云端半句转写回来做"否决复核"。
-# 拿到半句就立刻判、不必等满；一直等不到才按超时算通过。
+# 给云端转写留出否决本地识别结果的时间。
 CONFIRM_VETO_HOLD_S = 0.6
 
 
@@ -101,28 +81,16 @@ logging.basicConfig(
 log = logging.getLogger("console")
 
 cfg = Config()
-music_mod.init(cfg)       # 音乐库要知道曲目目录在哪，必须在配置就绪后绑定
-weather_mod.init(cfg)     # 天气要读 region 段，同样在配置就绪后绑定
+music_mod.init(cfg)
+weather_mod.init(cfg)
 
 
 def persona_text() -> str:
-    """当前生效的人设 / 系统提示词。
-
-    优先读 persona.text；旧配置里没有这一项时，退回当前模型的老字段
-    models.<id>.instructions（Config 启动时已经做过一次迁移）。
-    """
-    text = str(cfg.get("persona", "text", default="") or "").strip()
-    if text:
-        return text
-    pid = str(cfg.get("models", "active", default="doubao"))
-    return str(cfg.get("models", pid, "instructions", default="") or "")
+    return str(cfg.get("persona", "text", default="") or "").strip()
 
 
 def voice_label(provider_id: str, value: str) -> str:
-    """音色 ID → 界面上的名字（Vivi / 云舟 / 龙安千 / 许南川）。
-
-    只用于运行日志与切换步骤这类给人看的文案；协议里永远发 ID。
-    """
+    """音色 ID 换成人看的名字，只用在日志和提示里；协议里永远发 ID。"""
     if not value:
         return "默认"
     meta = catalog.get_provider(provider_id) or {}
@@ -136,31 +104,14 @@ def voice_label(provider_id: str, value: str) -> str:
 
 
 def provider_sings(provider_id: str) -> bool:
-    """这个模型能不能唱歌？（catalog 里的 sing 字段，缺省按"能"处理）
-
-    豆包开 `enable_music` 后能带旋律直接唱；千问那条实时链路没有对应参数，
-    让它"唱"只会把词念出来。切换弹窗的提示与点歌的降级都读这一处，
-    不要再按模型名写 if——以后加模型只改 catalog。
-    """
+    """千问链路没有 enable_music，切换提示和点歌降级共用模型目录中的能力标记。"""
     meta = catalog.get_provider(provider_id) or {}
     return bool(meta.get("sing", True))
 
 
-app = FastAPI(title="实时语音控制台")
+app = FastAPI(title="实时语音控制台", version=CONSOLE_VERSION)
 
-# 表情收敛：全程只用三种表情，其余一律停用（白名单是硬闸，
-# 超出这里的名字在 set_face / /api/face / 机器人端都会被拒绝）
 FACE_WHITELIST = {"awkward", "think", "dance"}
-
-# 配置里的旧人设常写着"你只能聊天，不能执行任何动作"。这句话会直接让模型
-# 否认自己的能力——用户问"你会跳舞吗"，它答"我是迎宾机器人，暂时不会跳舞"。
-# 会话建立时统一抹掉，再补一段真实能力说明。
-_DENIAL_PATTERNS = (
-    "你只能聊天，不能执行任何动作。",
-    "你只能聊天，不能执行任何动作",
-    "不能执行任何动作。",
-    "不能执行任何动作",
-)
 
 ACTION_HINT = (
     "\n\n【动作能力】你可以做这几个动作：鼓掌、挥手、握手、敬礼、跳舞。"
@@ -173,25 +124,14 @@ ACTION_HINT = (
 
 def _with_action_hint(instructions: str) -> str:
     text = str(instructions or "")
-    for pattern in _DENIAL_PATTERNS:
-        text = text.replace(pattern, "")
     return text.rstrip() + ACTION_HINT
 
-# ---------------------------------------------------------------------------
-# 访问控制
-#   * /api/*       需要"登录会话"（Cookie）或 Authorization: Bearer <令牌>
-#   * /ws/console  需要同一个会话 Cookie（浏览器 WebSocket 能自动带 Cookie）
-#   * /robot       机器人代理用 Authorization 头带令牌（不再放 URL）
-# 令牌在首次启动时随机生成，落盘并收紧文件权限，可在界面上轮换。
-# ---------------------------------------------------------------------------
 
 SESSION_COOKIE = "vc_session"
 SESSION_MAX_AGE = 7 * 24 * 3600
 PUBLIC_API_PATHS = {"/api/auth/login", "/api/auth/status"}
 
-# sid -> 过期时刻（time.monotonic）。原来是 set，只增不减、
-# 永不过期：泄露过的 sid 永久有效，进程长跑还会缓慢增长。
-# 有效期与浏览器 Cookie 的 max_age 对齐（7 天），到期即失效并被清理。
+# 服务端会话与浏览器 Cookie 同时过期。
 _sessions: dict[str, float] = {}
 _sessions_lock = threading.Lock()
 _login_fails: dict[str, list[float]] = {}
@@ -204,11 +144,7 @@ def _sweep_sessions_locked(now: float) -> None:
 
 
 def _mask_token(value: str) -> str:
-    """日志里只留前4后4：够核对是哪一枚，又不足以拿去登录。
-
-    launcher.token_from_log() 的正则只认 ≥16 位连续 URL-safe 字符，
-    这里的省略号不在字符类里，所以脱敏串不会被误当成令牌。
-    """
+    """日志和界面仅显示令牌的首尾字符。"""
     if len(value) <= 8:
         return "…"
     return f"{value[:4]}…{value[-4:]}"
@@ -226,7 +162,7 @@ def token_matches(value: str) -> bool:
 
 
 def open_session() -> str:
-    """新建一个登录会话；顺手清扫过期会话（E1）。"""
+    """新建会话，顺手清扫过期的。"""
     sid = secrets.token_urlsafe(24)
     now = time.monotonic()
     with _sessions_lock:
@@ -263,18 +199,14 @@ def is_authed(request: Request) -> bool:
     return False
 
 
-# 登录限流从"每分钟 8 次"改成"递增冷却"，并给本机放行。
-# 老实现的两个问题：窗口只有 60 秒，20 次 / 50 次这种长周期档位永远达不到；
-# 而且没有人能恢复——隧道下所有请求的来源都是 127.0.0.1，有人把门拍烂，
-# 你自己也进不去。现在改成三档冷却，冷却从"最后一次失败"起算。
+# 累计失败次数 -> 冷却秒数，从最后一次失败起算。
+# 窗口给到 1 小时，长周期档位才可能命中；本机来源单独放行，
+# 否则隧道下（源地址全是 127.0.0.1）有人把门拍烂，自己也进不去。
 _LOGIN_TIERS_DEFAULT: tuple[tuple[int, int], ...] = ((8, 60), (20, 600), (50, 3600))
 
 
 def login_limit() -> dict[str, Any]:
-    """读 server.login_limit。非法值一律退回默认，不让配置把门锁死。
-
-    老 config.json 里没有这一段，取到空 dict 后照样按默认档位跑。
-    """
+    """读 server.login_limit；非法值退回默认，不让一处填错把门锁死。"""
     conf = cfg.get("server", "login_limit", default={}) or {}
     try:
         window = int(conf.get("window") or 3600)
@@ -301,18 +233,12 @@ def lock_seconds(client: str) -> int:
         _login_fails[client] = hits
     else:
         _login_fails.pop(client, None)      # 顺手清条目，别让字典只增不减
-    # tiers 已经按阈值升序，从最高档往下找第一个达标的：8 次没到 20 次时
-    # 只有 60 秒档能命中，失败累积到 20 次立刻换成 600 秒，不用重算历史。
+    # 从最高档往下找第一个达标的，失败累积到下一档就自动换更长的冷却
     for fails, secs in reversed(conf["tiers"]):
         if len(hits) >= fails:
             remain = int(secs - (now - hits[-1]))
             return remain if remain > 0 else 0
     return 0
-
-
-def too_many_fails(client: str) -> bool:
-    """旧名字保留：语义是"现在是不是还不能试"。"""
-    return lock_seconds(client) > 0
 
 
 def note_fail(client: str) -> int:
@@ -326,16 +252,12 @@ def note_fail(client: str) -> int:
 
 
 def clear_fails(client: str) -> None:
-    """登录成功就把这个来源的失败记录抹掉（失败记录不随成功清掉的话，错了 7 次再成功也白搭）。"""
+    """登录成功就把这个来源的失败记录抹掉，否则错了 7 次之后再成功，冷却还挂着。"""
     _login_fails.pop(client, None)
 
 
 def _is_loopback_host(host: str) -> bool:
-    """来源地址是不是回环。
-
-    `:ffff:127.0.0.1` 是 IPv6 写法的 IPv4 回环，先取回 ipv4_mapped 再判：
-    这样判定只依赖地址本身，不依赖解释器怎么处理映射形式。
-    """
+    """也识别 IPv4 映射地址，例如 ::ffff:127.0.0.1。"""
     try:
         addr = ipaddress.ip_address(host)
     except ValueError:
@@ -346,16 +268,7 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def loopback_exempt(request: Request) -> bool:
-    """这次登录算不算"坐在电脑前的本人"。
-
-    两个条件缺一不可：
-      1. 请求没经过反向代理 —— cloudflared 下所有请求的源地址都是 127.0.0.1，
-         不把这一条排掉，等于给隧道开了个不限流的后门；
-      2. 源地址确实是回环（127.0.0.1 / :1 / :ffff:127.0.0.1）。
-
-    来源伪造成回环是做不到的：TCP 握手要求 SYN-ACK 回到源地址，
-    伪造成 127.0.0.1 就等于要求对端把包送回攻击者自己机器。
-    """
+    """反向代理也会从回环地址连入，只有直接来自本机的请求才能豁免限流。"""
     if request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for"):
         return False
     host = request.client.host if request.client else ""
@@ -363,13 +276,7 @@ def loopback_exempt(request: Request) -> bool:
 
 
 def client_key(request: Request) -> str:
-    """登录限流用的客户端标识。
-
-    走 cloudflared / 其它反向代理时 request.client.host 全是 127.0.0.1，
-    限流会退化成"全局"：任意一个人连续输错 8 次，合法用户一分钟内也进不来。
-    `server.trust_proxy` 打开后才信任代理头（默认关闭，否则请求头可被伪造
-    绕过限流）。只取第一跳，链式转发不追溯。
-    """
+    """反向代理下连接地址相同，仅在显式信任代理时使用其第一跳地址。"""
     if bool(cfg.get("server", "trust_proxy", default=False)):
         for header in ("cf-connecting-ip", "x-forwarded-for"):
             value = request.headers.get(header)
@@ -408,7 +315,7 @@ async def api_login(request: Request) -> JSONResponse:
             )
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001
+    except (ValueError, UnicodeError):
         body = {}
     if not token_matches(str(body.get("token", "")).strip()):
         if local:
@@ -427,8 +334,7 @@ async def api_login(request: Request) -> JSONResponse:
     response.set_cookie(
         SESSION_COOKIE, sid, max_age=SESSION_MAX_AGE,
         httponly=True, samesite="lax", path="/",
-        # 只有本机确实启用了 HTTPS 才加 Secure；
-        # 局域网明文 HTTP 下加了会导致登录后立刻掉线。
+        # 只有确实启用 HTTPS 才加 Secure，明文局域网下加了会登录即掉线
         secure=bool(cfg.get("server", "tls", default=False)),
     )
     log.info("控制台登录成功（%s）", client)
@@ -464,12 +370,7 @@ async def api_auth_rotate(request: Request) -> JSONResponse:
 
 
 class _AuditWriter:
-    """审计流水写入器。
-
-    动作 / 音乐审计原来是每条记录在事件循环里 `open + write + close`，
-    在"确认执行"的关键路径上多出一次同步 I/O。改成单线程队列：
-    调用方只入队（O(1)、不阻塞），写盘在后台线程串行完成，顺序不变。
-    """
+    """按入队顺序写审计日志，避免磁盘延迟阻塞语音确认。"""
 
     def __init__(self) -> None:
         self._queue: thread_queue.Queue[tuple[Path, dict[str, Any]] | None] = (
@@ -501,9 +402,8 @@ class _AuditWriter:
 
 _audit = _AuditWriter()
 
-# 后台任务统一登记。裸 create_task 不保存引用时，长任务理论上
-# 可能被 GC，异常也只剩一句 "Task exception was never retrieved" 没人处理。
-# 所有后台任务都走 spawn()：进集合、结束时回调记日志、取消不算异常。
+# 后台任务统一走 spawn()：持有引用、结束时记异常、取消不算异常。
+# 裸 create_task 不保存引用可能被 GC，出错也只剩一句没人看的警告。
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
 
 
@@ -535,17 +435,12 @@ class Hub:
         self.robot_since = 0.0
         self.consoles: set[WebSocket] = set()
 
-        # 当前连接机器人：同一网络里可能同时有好几台机器人连着本机。
-        # 通道仍然只有一条（self.robot 就是被选中的那一条），但"接入"和"选中"
-        # 分开了 —— 没被选中的留在 _robots 里待接入，不踢它、也不给它发/收音频。
-        # 若按"后来的顶掉前一台"处理，被顶的那台立刻重连、再把新的顶掉，两台
-        # 一秒轮一次，用户看到的就是"第一台和第二台交替应答"。
+        # 同一网络里可能有好几台机器人连着，但通道只有一条（self.robot）。
+        # 没被选中的留在 _robots 里待接入：不踢、也不收发音频。
         self._robots = robot_registry.Registry()
-        # 机器人记录只在本次运行内有效。退出控制台后不保留在线/离线列表，
-        # 下次启动以实际上线的机器人为准，因此 current 从空开始（第一台上线接管）。
+        # 选择只在本次运行内有效，current 从空开始，第一台上线自动接管
         self.current_key = ""
         self._seen: list[dict[str, Any]] = []
-        self._clear_legacy_robots()
         self._robot_lock = asyncio.Lock()
 
         self.enabled = False
@@ -558,19 +453,16 @@ class Hub:
         self.session_started = 0.0
         self.connect_ms = 0
 
-        # 会话建立中的占位：35 秒的握手不再持 self._lock，
-        # 用这两个字段防重入 + 判断"握手期间是否已被要求结束"。
+        # 握手最长 35 秒，不持锁；用这两个字段防重入、判断期间是否被要求结束
         self._connecting = False
         self._session_epoch = 0
-        # 非免唤醒模式下，会话建立失败后回到 listening 的时间点
+        # 会话建立失败后，回到 listening 的时间点
         self._wake_retry_at = 0.0
 
-        # KWS 推理专用单线程池：三路 ONNX 推理移出事件循环，
-        # 单线程保证三路喂帧顺序与调用顺序一致。
+        # KWS 推理专用单线程池：ONNX 推理移出事件循环，单线程保证喂帧顺序
         self._kws_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kws")
 
-        # 云端输出采样率校验：回执明确写了别的采样率时置位，
-        # 并拒绝把音频推给机器人（机器人固定 24 kHz）。
+        # 回执里写了别的采样率时置位，并拒绝推给机器人（它固定 24 kHz）
         self._audio_rate_mismatch = False
         self._audio_rate_warned = False
 
@@ -580,11 +472,8 @@ class Hub:
             score=cfg.get("wake", "score", default=1.5),
         )
 
-        # 音乐播放期间的"停止词"引擎：词表独立成文件
-        # （data/keywords_stop.txt），不与唤醒词 keywords.txt 互相覆盖。
-        # 阈值默认 0.25，比唤醒词（0.1）保守——宁可喊停多试一次，
-        # 也不要歌里撞个词就把歌停了。加载放在放歌前（见 _start_music），
-        # 麦克风回调里不重试，失败只提示一次。
+        # 停止词独立一份关键词文件，不覆盖唤醒词。
+        # 阈值比唤醒词保守：宁可喊停多试一次，也不要歌里撞个词就停。
         self._stop_kw = WakeWordEngine(
             words=list(cfg.get("music", "stop_words", default=MUSIC_STOP_WORDS)
                        or MUSIC_STOP_WORDS),
@@ -592,11 +481,8 @@ class Hub:
             keywords_path=wakeword.KEYWORDS_PATH.with_name("keywords_stop.txt"),
         )
 
-        # 二次确认的本地判定引擎：确认窗口里"确认/开始"这类短词由本地
-        # KWS 直接认，不再等云端口述（实测播报完要 3~10 秒才听到"确认"）。
-        # 阈值比唤醒词（0.1）保守得多：误命中会让机器人真的动起来，宁可多听一遍。
-        # 词表分两档、「可以/好的」靠逐词 boosting 降一档灵敏度进来。
-        # 加载同样放在后台（_ensure_confirm_kw），麦克风回调里只喂数据不加载。
+        # 确认词由本地 KWS 直接认，不等云端口述（实测要 3~10 秒）。
+        # 阈值保守：误命中会让机器人真的动；加载放后台，回调里只喂数据。
         self._confirm_kw = WakeWordEngine(
             words=list(cfg.get("actions", "confirm_words", default=CONFIRM_KWS_ALL)
                        or CONFIRM_KWS_ALL),
@@ -604,11 +490,11 @@ class Hub:
             scores=dict(CONFIRM_KWS_SCORES),
             keywords_path=wakeword.KEYWORDS_PATH.with_name("keywords_confirm.txt"),
         )
-        # 开确认窗口那一刻的转写缓冲内容：复核时只需要"窗口内新说的那半句"，
-        # 把窗口前的残留切掉，免得拿上一句里的"不"把这次确认废掉
+        # 开窗时的转写位置：复核只看窗口内新说的半句，
+        # 免得拿上一句里的"不"把这次确认废掉
         self._confirm_kw_base = ""
 
-        # 免唤醒：不判唤醒词、始终保持会话；会话断了由 tick 自动重建
+        # 免唤醒：不判唤醒词，会话断了由 tick 重建
         self._hf_retry_at = 0.0
         self._hf_fails = 0
 
@@ -617,16 +503,15 @@ class Hub:
         self._preempt_keep_buf = False   # 预判打断时别把半句转写落档（等 final）
         self._preempt_pending = False    # 预判之后还在等 final
         self._preempt_fired = False      # 等不到 final，已用半句兜底点过歌
-        self._preempt_fired_at = 0.0     # 兜底点歌的时刻
-        self._preempt_keep_at = 0.0      # 置 keep_buf 的时刻
+        self._preempt_fired_at = 0.0     # 兜底点歌的时刻，过期作废
+        self._preempt_keep_at = 0.0      # 置 keep_buf 的时刻，过期作废
 
-        # 天气预判：和点歌同一个道理——模型没有实时天气数据，让它先开口
-        # 就会答一句"今天天气挺好的"，我们再打断播真数据，听起来像它说错了。
-        # 半句听出在问天气就先压住下行，final 到了直接念本地取到的天气。
+        # 天气也做预判：模型没有实时数据，先开口就会说错，再打断播真数据
+        # 听起来更怪。半句听出在问天气就先压下行，final 到了直接念本地数据。
         self._weather_preempt_done = False
         self._weather_hint_at = 0.0      # 上次提示"还没设地区"的时间，防连珠炮
 
-        # 上行健康度：积压/丢帧/发送耗时，用来判断"是不是网络原因"
+        # 上行健康度：积压、丢帧、发送耗时，用来看是不是网络原因
         self._up_dropped = 0
         self._up_warn_at = 0.0
         self._up_send_ms = 0.0
@@ -640,12 +525,10 @@ class Hub:
         self.turns = 0
         self.last_rtt_ms = 0
 
-        # 对话全程记录：从"开启语音"起记录每一件事（唤醒词、欢迎语、用户与模型的话），
-        # 页面刷新后依然可见，方便调试。role: user | assistant | event
+        # 对话全程记录，刷新页面不丢；role: user | assistant | event
         self.chat_records: deque[dict[str, Any]] = deque(maxlen=400)
         self._asst_partial = ""
-        # 用户语音的 delta 累积：provider 被打断时可能只给 delta、不给 final，
-        # 靠这份缓冲兜底落档，避免"我说了停，对话里却没有这句"
+        # 被打断时可能只有 delta 没有 final，这里兜底落档
         self._speech_buf = ""
         self._chat_dup: tuple[str, float] = ("", 0.0)
 
@@ -654,7 +537,7 @@ class Hub:
         self.greeting_key: tuple[str, str, str] = ("", "", "")   # (provider, voice, text)
         self._greet_mute_until = 0.0     # 欢迎语播放期间，麦克风上行全部替换为静音帧
 
-        # 当前表情（awkward / think / dance），只做屏显
+        # 当前表情，只做屏显
         self.face = "awkward"
         self.face_since = time.monotonic()
 
@@ -667,35 +550,29 @@ class Hub:
         self._prompt_seq = 0
         # 云端合成串行化：预热和现场兜底同时开两路会互相抢额度，反而更慢
         self._synth_lock = asyncio.Lock()
-        # 下行静音闸门：动作确认/执行期间丢弃模型返回的音频。
-        # 不设这道闸门时，模型会对着"确认"两个字自说自话（"确认啥呀？"），
-        # 而且极可能和确认播报、动作音效叠在一起，听起来像两个人在同时说话。
+        # 确认和执行期间丢弃模型下行音频，否则模型会对着"确认"自说自话，
+        # 还会和确认播报叠在一起
         self._down_gate_until = 0.0
         self._dance_task: asyncio.Task | None = None
         # 提示音（含离线 TTS）预计播完的时刻：用户抢在提示没说完时回答「确认」，
         # 要等它说完再应「好的」，否则两条声音会叠在一起
         self._prompt_playing_until = 0.0
 
-        # 音乐库 / 点歌：播放任务、当前曲目、播放位置（秒）
-        # 音乐和模型语音走同一条扬声器通路，所以播放期间必须把下行音频闸住，
-        # 否则就是"歌曲 + 模型说话"两路声音糊在一起。
-        # source=model-sing 的"虚拟曲目"没有推流任务：模型直接开口唱，
-        # 它的音频本来就是正常下行，这里只借 music 状态复用停止词打断与前端进度条。
+        # 音乐和模型语音走同一条扬声器，播放期间必须闸住下行。
+        # source=model-sing 是虚拟曲目：模型直接唱，这里只借状态复用
+        # 停止词打断和前端进度条，没有推流任务。
         self.music_task: asyncio.Task | None = None
         self.music: dict[str, Any] | None = None
         self.music_seq = 0
         self._sing_hint_logged = False
-        # model-sing 的兜底看门狗：收尾不能只依赖 turn_done，
-        # 云端因 cancel/错误不再发 response.done 时，music 会一直非空、
-        # 后续每一句都被"音乐播放中"吞掉。
+        # 收尾不能只等 turn_done：云端 cancel 后可能不再发 response.done，
+        # music 一直非空，后面每句都会被"音乐播放中"吞掉
         self._sing_guard: asyncio.Task | None = None
         self._sing_started = 0.0
         self._sing_last_audio = 0.0
         self._sing_heard = False
 
-        # 音乐播放中的语音打断：不用"音乐回采稳态之上的 RMS 突增"判断插话
-        # （一有动静歌就停，太灵敏），改为本地 KWS 持续听
-        # "停止"类指令词（见 MUSIC_STOP_WORDS），命中才停歌切倾听。
+        # 放歌时用本地 KWS 听停止词，命中才停；RMS 突增太灵敏，早有取舍。
         # _barge_lock 防止同一句"停止"在停歌过程中重复触发。
         self._barge_lock = False
 
@@ -710,11 +587,10 @@ class Hub:
         self._logs: deque[dict[str, Any]] = deque(maxlen=300)
         self.tunnel = Tunnel()
         self._tunnel_guard: asyncio.Task | None = None
-        # 公网模式下"机器人还没拿到最新地址"的挂起标记：切换时同步失败、
-        # 看门狗重启隧道都会挂上，看门狗每 60 秒补试，成了就清掉
+        # "机器人还没拿到最新公网地址"的挂起标记，看门狗每 60 秒补试一次
         self._tunnel_pending_sync = False
 
-    # ---------------- 基础设施 ----------------
+    # 基础设施
     def push_log(self, message: str, level: str = "info") -> None:
         item = {"t": time.strftime("%H:%M:%S"), "level": level, "msg": message}
         self._logs.append(item)
@@ -726,13 +602,7 @@ class Hub:
         await asyncio.wait_for(ws.send_json(payload), timeout=0.5)
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
-        """广播给所有浏览器：并发发送 + 单条 0.5 秒超时。
-
-        以前是 for 循环串行 await send_json、没有超时：一个挂死/半开的标签页
-        就能把模型下行（on_session_event 里的每个 delta）和 tick（静默超时、
-        免唤醒保活、确认超时）一起拖住。现在并发发送，谁超时谁被摘掉，
-        其余浏览器不受影响；调用方仍是 create_task 异步触发，不阻塞业务。
-        """
+        """各浏览器独立超时，避免单个断线页面阻塞音频转发。"""
         if not self.consoles:
             return
         targets = list(self.consoles)
@@ -744,14 +614,10 @@ class Hub:
             if isinstance(result, BaseException):
                 self.consoles.discard(ws)
 
-    # ---------------- 对话记录 ----------------
+    # 对话记录
     def _push_chat(self, role: str, text: str, tag: str = "",
                    broadcast: bool = True) -> None:
-        """写一条对话记录并推给所有浏览器（服务端留档，刷新页面不丢）。
-
-        broadcast=False 用于"已有实时流式广播"的会话文本（用户 final / 模型累计），
-        只落档不重播，避免前端出现重复气泡；唤醒词、欢迎语、事件则直接广播。
-        """
+        """流式文本已推送时只留档，避免浏览器重复显示。"""
         text = (text or "").strip()
         if not text:
             return
@@ -773,12 +639,7 @@ class Hub:
         self._push_chat("event", text)
 
     def note_user_said(self, text: str, tag: str = "", quiet: bool = True) -> bool:
-        """把"用户说了什么"落进对话记录，带 3 秒同文去重。
-
-        正常路径（provider 给了 final 转写）已经落过档，这里再调用只会被去重挡掉；
-        真正要救的是被打断、只来了 delta 的句子 —— 例如用户喊"停"之后我们立刻
-        cancel 了模型的回复，豆包就不一定再发 completed 事件了。
-        """
+        """只收到流式转写的轮次也要归档，短时间内的重复文本只记一次。"""
         text = (text or "").strip()
         if not text:
             return False
@@ -791,17 +652,14 @@ class Hub:
         return True
 
     def _flush_speech_buf(self) -> None:
-        """兜底：把只收到 delta、没等到 final 的用户语音补进对话记录。
-
-        这里要广播 final —— 前端靠它把还在闪烁的"用户"气泡定稿；
-        正常路径已经 final 过的句子会被 note_user_said 的 3 秒去重挡掉。
-        """
+        """把只收到 delta 的语音补成 final，前端靠它把闪烁的气泡定稿。"""
         text = self._speech_buf.strip()
         self._speech_buf = ""
         if text:
             self.note_user_said(text, quiet=False)
 
     def snapshot(self) -> dict[str, Any]:
+        link = _link_snapshot()
         return {
             "enabled": self.enabled,
             "state": self.state,
@@ -824,8 +682,6 @@ class Hub:
             "robot_online": self.robot is not None,
             "robot_info": self.robot_info,
             "robot_since": self.robot_since,
-            # 当前连接机器人：界面的「当前连接机器人」面板整块读这一份，
-            # 状态推送本来就跟着每次变化走，不需要再开一个轮询接口。
             "robots": self.robots_payload(),
             "wake": self.wake.status(),
             "kws": {
@@ -848,17 +704,14 @@ class Hub:
             },
             "tunnel": {
                 "running": self.tunnel.running,
-                # 手动填公网地址的功能已删，公网地址只来自自动隧道
                 "url": self.tunnel.public_url,
                 "ws": ws_url(self.tunnel.public_url),
                 "console": f"{self.tunnel.public_url}/" if self.tunnel.public_url else "",
                 "error": self.tunnel.error,
                 "binary": bool(self.tunnel.binary()),
             },
-            "lan_url": f"ws://{lan_ip()}:{cfg.get('server', 'port', default=8770)}/robot",
-            # 机器人真正要连的地址由 link.mode 决定（局域网 / 公网）。
-            # lan_url 保留原字段名与含义，老前端/脚本不受影响。
-            "link": _link_snapshot(),
+            "lan_url": link["lan_url"],
+            "link": link,
             "music": self.music_snapshot(),
             # 天气只放两个轻量字段：完整状态（含缓存与当前温度）走 /api/weather，
             # 不能塞进每 40ms 就可能推一次的状态快照里
@@ -892,25 +745,12 @@ class Hub:
     async def push_state(self) -> None:
         await self.broadcast({"t": "state", "data": self.snapshot()})
 
-    # ---------------- 免唤醒 ----------------
+    # 免唤醒
     def _hands_free(self) -> bool:
-        """免唤醒模式：不看唤醒词，始终保持"已唤醒"的会话。
-
-        用户要的是"打开这个开关就当它一直醒着"：开关一开立刻建会话，
-        静默超时不收会话，会话被云端断开/自己 closed 了由 tick 自动重建。
-        关掉开关就回到原来的唤醒词流程（当前会话会结束，等下一次唤醒）。
-        """
+        """免唤醒模式在断线后自动重建会话。"""
         return bool(cfg.get("wake", "hands_free", default=False))
 
-    # 表情联动（只在服务端做，浏览器关掉表情也照常切换）
-    #
-    # 规则：
-    #   * 待机 / 等唤醒词 / 关闭语音 / 出错        → awkward（默认表情）
-    #   * 会话里（唤醒后、机器人不在说话时）      → think（思考）
-    #   * 机器人说话（欢迎语/回答/播报/动作/唱歌） → dance（跳舞律动）
-    # 其余表情（happy/listen/celebrate…）一律停用。
-    # 注意：机器人端 agent 的 FaceKeeper 每 3 秒续期一次，否则桥接层的
-    # manual_hold_sec（5 秒）一到就回落到运控状态机的映射脸。
+    # 浏览器关闭时仍需切换表情；FaceKeeper 每三秒续期以覆盖桥接层的五秒保持期。
     FACE_BY_STATE = {
         "idle": "awkward",
         "listening": "awkward",    # 已开语音、等唤醒词：默认表情
@@ -942,26 +782,11 @@ class Hub:
         if error:
             self.last_error = error
         spawn(self.push_state())
-        # 状态一变就把表情拨回该状态的默认值，会话内部的细分
-        # （聆听 / 思考）由 on_session_event 进一步覆盖。
-        # set_face 同名会直接返回，所以这里不做 state != old 判断也没副作用。
-        # 注意不能加 `if self.robot is not None`：机器人不在线时也要把
-        # self.face 记准，否则重连时 attach_robot 会把旧表情补发上屏。
+        # 状态一变就把表情拨回默认值，会话内的细分由 on_session_event 覆盖。
+        # 机器人不在线时也要记准 self.face，否则重连会把旧表情补上屏。
         self.set_face(self.FACE_BY_STATE.get(state, "awkward"), f"state:{state}")
 
-    # ---------------- 当前连接机器人 ----------------
-    def _clear_legacy_robots(self) -> None:
-        """清掉配置里遗留的机器人记录。
-
-        只保留本次运行的内存列表：退出后既不记住选中的那台，也不保留离线条目，
-        下次启动以实际上线的机器人为准。旧配置里残留的 current / known 会让人
-        误以为"上次那台还在"，这里顺手清空一次。
-        """
-        legacy = cfg.get("robot", "known", default=[]) or []
-        legacy_current = str(cfg.get("robot", "current", default="") or "")
-        if legacy or legacy_current:
-            cfg.update({"robot": {"current": "", "known": []}})
-
+    # 当前连接机器人
     def _known_rows(self) -> list[dict[str, Any]]:
         """本次运行期间见过的机器人（仅内存，退出即清空）。"""
         return [dict(item) for item in self._seen]
@@ -1002,10 +827,7 @@ class Hub:
         }
 
     def _robots_hint(self, current_name: str, online: bool) -> str:
-        """面板上方那句提示：说明当前由哪台机器人响应语音。
-
-        面板提示属于灰色说明，句末不加句号（与「大标题 + 灰色小标题」同一条规则）。
-        """
+        """根据当前选中的机器人生成设备面板提示。"""
         if not self.current_key:
             if self._robots.count() == 0:
                 return "当前没有在线的机器人"
@@ -1031,13 +853,7 @@ class Hub:
             return False
 
     async def attach_robot(self, ws: WebSocket, ip: str = "") -> None:
-        """机器人连上来：先登记，等它的 hello 报上主机名再决定它是谁。
-
-        不再"后来的顶掉前一台"：顶掉会让被顶的那台立刻重连，两台轮流
-        抢通道。现在所有机器人留在列表里，只有被选中的那台拿通道；谁被选中
-        由 robot.current 决定，只有用户手动切 / 选中的那台自己重连 / 首次使用
-        这三种情况会变。
-        """
+        """收到 hello 后才确定设备身份，未选中机器人的连接仍然保留。"""
         async with self._robot_lock:
             self._robots.attach(ws, ip, time.monotonic())
             self.push_log(f"机器人已接入（{ip or '地址未知'}），等待上报身份")
@@ -1050,11 +866,9 @@ class Hub:
             if peer is None:
                 return
             old_key = peer.key
-            # 升级前的老 agent 可能没报主机名，选择被存成了 ip:<地址>；
-            # 这一版它报了主机名，key 会变成 h:<主机名>。这里把"同一台"认出来，
-            # 否则用户明明选着它，升级后却变成"选中的机器人不在线"。
+            # hello 确认设备身份后，已选中的临时连接切换到稳定标识。
             follows = robot_registry.should_follow(
-                self.current_key, old_key, peer.ip, robot_registry.derive_key(info, peer.ip),
+                self.current_key, old_key, robot_registry.derive_key(info, peer.ip),
             )
             result = self._robots.identify(old_key, info, time.monotonic())
             peer = result.peer
@@ -1064,18 +878,16 @@ class Hub:
                     await result.replaced_ws.close(code=4000, reason="same robot reconnected")
 
             if follows and result.rekeyed:
-                # 选中的这台换了标识（IP → 主机名），把本次运行的选择跟过去，
-                # 否则列表里会出现"同一台机器人两条记录"。
                 self.current_key = peer.key
-            elif not robot_registry.is_probe(peer.ip, info) and robot_registry.needs_adopt(
+            elif not robot_registry.is_placeholder_peer(peer.ip, info) and robot_registry.needs_adopt(
                 self.current_key, peer.key, self._known_keys()
             ):
                 self.current_key = peer.key
                 self.push_log(f"已把「{peer.name}」设为当前机器人")
 
-            # 调试用的假机器人（回环 + 没报主机名）不进历史，免得真机上出现
+            # 本机调试连接（回环 + 没报主机名）不进历史，免得列表里出现
             # 一条"机器人 127.0.0.1"的离线记录让人以为是真机
-            if not robot_registry.is_probe(peer.ip, info):
+            if not robot_registry.is_placeholder_peer(peer.ip, info):
                 self._remember(peer)
             if peer.key == self.current_key:
                 await self._activate(peer.key)
@@ -1120,11 +932,7 @@ class Hub:
         )
 
     async def select_robot(self, key: str) -> dict[str, Any]:
-        """手动切换当前机器人：断上一台 → 清语音会话 → 接新的一台。
-
-        重复选同一台时直接返回（changed=false），**不动正在进行的会话** ——
-        用户连点两下、或者页面自动重放一次请求，都不该把人家说到一半的对话掐掉。
-        """
+        """重复选择同一台机器人时保留正在进行的语音会话。"""
         key = str(key or "").strip()
         async with self._robot_lock:
             peer = self._robots.get(key)
@@ -1191,11 +999,7 @@ class Hub:
             }
 
     async def _release_voice(self, reason: str) -> None:
-        """把语音彻底收干净：会话、音乐、动作、上行队列、采集开关。
-
-        换机器人时必须走这一遍。少收一样就会出现"上一台把最后半句说完"、
-        "旧会话的音频灌到新机器人喇叭上"这类串线现象。
-        """
+        """切换设备前清空音频、采集和动作状态，防止旧会话串到新设备。"""
         if self.music is not None:
             await self.stop_music(reason, quiet=True)
         was_live = self.enabled or self.session is not None or self._connecting
@@ -1225,7 +1029,7 @@ class Hub:
                 return
             was_active = peer.key == self._robots.active_key
             self._robots.drop(peer.key)
-            if not robot_registry.is_probe(peer.ip, peer.info):
+            if not robot_registry.is_placeholder_peer(peer.ip, peer.info):
                 self._remember(peer)
             if not was_active:
                 self.push_log(f"机器人「{peer.name}」已离线（非当前机器人）")
@@ -1246,11 +1050,7 @@ class Hub:
             await self.push_state()
 
     async def send_robot(self, payload: Any) -> None:
-        """只发给"被选中的那台" —— 待接入的机器人一个字都收不到。
-
-        这是"同一时间只有一台响应"的最后一道闸门：所有下行（语音、表情、
-        动作、采集开关）都走这里，路由错了也不会串到第二台。
-        """
+        """机器人下行消息只路由到当前选中设备。"""
         ws = self.robot
         if ws is None:
             return
@@ -1288,7 +1088,7 @@ class Hub:
         peer = self._robots.by_ws(ws) if ws is not None else None
         if kind == "hello":
             if ws is None:
-                # 没有连接上下文（内部调用/探针）：只更新状态，不动选择
+                # 没有连接上下文（内部调用）：只更新状态，不动选择
                 self.robot_info = dict(msg.get("info") or {})
                 await self.push_state()
                 return
@@ -1335,12 +1135,7 @@ class Hub:
 
     def _kws_tick(self, frame: bytes, want_confirm: bool, want_stop: bool,
                   want_wake: bool) -> dict[str, str | None]:
-        """在 KWS 线程里跑一次推理。
-
-        只喂**已就绪**的引擎，绝不在这里加载模型 —— 加载留在
-        `_ensure_confirm_kw` / `_ensure_stop_kw` / `enable()` 的 to_thread 路径。
-        单线程池保证三路喂帧顺序与调用顺序一致（流式 KWS 有状态，不能并发喂）。
-        """
+        """单线程按输入顺序送帧，只使用后台已加载的引擎。"""
         out: dict[str, str | None] = {}
         if want_confirm:
             out["confirm"] = self._confirm_kw.feed(frame)
@@ -1358,11 +1153,7 @@ class Hub:
         self.mic_wave.append(level)
 
         now = time.monotonic()
-        # 二次确认的本地判定：播报刚说完就开口说「确认」，云端口述
-        # 往往要好几秒才回来；这里用本地 KWS 直接把确认词认出来，立刻执行，
-        # 云端 ASR 那条路完全保留（"好的 / 可以"这类仍由它判）。
-        # 三个前提缺一不可：正在等确认、引擎就绪、**不在播报静音窗里**
-        # ——提示词里就有"是否确认执行"，扬声器回采会把它自己听成"确认"。
+        # 提示音本身含有「确认」，需等静音窗口结束再接受本地关键词。
         want_confirm = bool(
             self.enabled and self.state == "live"
             and self.pending_action is not None
@@ -1370,10 +1161,7 @@ class Hub:
             and self._confirm_kw.ready
             and now >= self._greet_mute_until
         )
-        # 音乐播放中的语音打断：不再"一有声音就停"，而是让本地 KWS
-        # 在放歌期间持续听"停止"类指令词，命中才停歌。麦克风回采的歌声本身
-        # 不会命中词表（词表避开了歌词常用字眼），模型侧的歌词转写也不受影响。
-        # 引擎在 _start_music 里预热过；没就绪就不喂，绝不在这里反复加载。
+        # 放歌时只识别预热好的停止词引擎，避免将扬声器回采当作打断。
         want_stop = bool(
             self.enabled and self.state == "live" and self.music is not None
             and cfg.get("music", "barge_in", default=True)
@@ -1433,13 +1221,7 @@ class Hub:
             spawn(self.wake_flow(word), "wake-flow")
 
     def _push_up(self, frame: bytes) -> None:
-        """把一帧上行音频塞进发送队列；队列满了**丢旧留新**。
-
-        原来是 put_nowait 直接抛 QueueFull 被忽略——丢的是**最新**那帧，
-        队列里始终压着 1.28 秒前的旧音频，网络一抖就越积越旧，模型听到的
-        是断断续续的过期声音（转写重复、听不到"确认"多半从这里来）。
-        现在满了就先扔掉积压的前半段，保证送出去的是"现在"。
-        """
+        """队列满时丢最旧一帧，以免上行延迟持续累积。"""
         queue = self._up_queue
         if queue.full():
             drop = max(1, queue.qsize() // 2)
@@ -1464,14 +1246,9 @@ class Hub:
         except asyncio.QueueFull:
             self._up_dropped += 1
 
-    # ---------------- 唤醒流程 ----------------
+    # 唤醒流程
     async def wake_flow(self, word: str) -> None:
-        """唤醒后：欢迎语播放与模型会话建立**并行**进行。
-
-        以前是串行的：欢迎语播完才开始连云端模型（握手 1~3 秒），
-        用户在这段时间里说话没人听。现在两个步骤同时跑，
-        欢迎语一播完（playback_done 收口静音窗口）就能立即对话。
-        """
+        """欢迎语播放和云端握手并行，避免握手期间错过用户开口。"""
         session_task = spawn(
             self.start_session(reason=f"唤醒词「{word}」")
         )
@@ -1492,12 +1269,7 @@ class Hub:
         )
 
     def _load_greeting_cache(self) -> bytes | None:
-        """缓存命中（文本/音色/模型一致）返回 PCM，否则 None。
-
-        修复：内存缓存按 (provider, voice, text) 做 key。以前切模型后
-        内存里的旧音频不会失效，唤醒后播的还是上一个模型的音色——这就是
-        "切了千问，欢迎语还是豆包声音" 的根源。
-        """
+        """音色也是缓存键的一部分，同一文本切换音色后要重新加载。"""
         key = self._greeting_key()
         if self.greeting_pcm is not None:
             if self.greeting_key == key:
@@ -1566,7 +1338,7 @@ class Hub:
         self._push_chat("assistant", text, tag="greet")
         self.push_log(f"欢迎语播放中（{duration:.1f}s）")
 
-    # ---------------- 语音动作（二次确认） ----------------
+    # 语音动作（二次确认）
     def _action_cfg(self) -> dict[str, Any]:
         return {
             "enabled": bool(cfg.get("actions", "enabled", default=True)),
@@ -1602,15 +1374,10 @@ class Hub:
         return self._action_cfg()["ack"]
 
     async def _hush(self, hold_s: float = 0.0) -> None:
-        """让机器人立刻闭嘴，并在 hold_s 秒内不再播模型的声音。
+        """让机器人闭嘴，并在 hold_s 秒内不再播模型音频。
 
-        动作走到"确认通过"这一步时，模型已经听见了用户那句"确认"，
-        不掐断它就会一本正经地回一句"确认啥呀？"。以前这里只发 flush，
-        模型的新音频照样往下推，于是和确认播报、动作音效叠成两个声音。
-
-        **即使 hold_s=0 也留 0.25 秒闸门** —— response.cancel 生效前
-        已经发出的那几帧会顺着管线流过来，不挡就会在点歌播报前面冒半句
-        模型的话（这正是"先回答、再被打断"的残影）。
+            即使 hold_s=0 也留 0.25 秒闸门：cancel 生效前已经发出的几帧会顺着
+            管线流过来，不挡就会在播报前面冒半句模型的话。
         """
         if self.session is not None:
             with contextlib.suppress(Exception):
@@ -1622,11 +1389,7 @@ class Hub:
         self._flush_asst_partial()
 
     def _audit_action(self, item: dict[str, Any]) -> None:
-        """动作审计：一行一条 JSON，落在 data/actions.jsonl，便于事后追溯。
-
-        只入队，写盘交给后台单线程，避免"确认执行"关键路径上
-        多一次同步 open/write/close。
-        """
+        """排队写入动作审计，语音确认流程无需等待磁盘。"""
         _audit.write(ACTION_LOG, item)
 
     def _cancel_pending(self, reason: str) -> None:
@@ -1639,13 +1402,7 @@ class Hub:
         spawn(self.push_state())
 
     async def on_user_utterance(self, text: str) -> None:
-        """每收到一句"用户说完了"的转写就走这里。
-
-        顺序：停止 →（音乐播放中则忽略）→ 点歌 → 天气 → 二次确认 → 新动作。
-        停止排最前，因为音乐和动作共用一套停止词，而且都不该走确认流程；
-        "音乐播放中"的闸门也提到点歌前面：放歌期间只认停止指令。
-        点歌排在天气前，因为"放一首雨天"里有"雨"字，先判点歌才不会当成问天气。
-        """
+        """停止指令优先；点歌先于天气，以免把歌名里的「雨」识别成天气问题。"""
         # 保险：这句话必须先出现在实时对话里，再谈要不要当成指令
         self.note_user_said(text)
         # 预判兜底标志只对"紧接着的那条 final"有效。这里无条件
@@ -1658,10 +1415,8 @@ class Hub:
         action_conf = self._action_cfg()
         music_conf = self._music_cfg()
 
-        # 停止指令优先级最高，而且**不需要二次确认**：
-        # 机器人正在跳舞、唱歌时还要先问一遍"是否确认停止"，那是安全问题。
-        # 停止意图必须"音乐 + 动作"一起收 —— 以前只听 KWS 的路径只停歌，
-        # 机器人会继续跳；现在两条路径都走这里/同一个收口。
+        # 停止指令优先级最高，不需要二次确认：跳舞时还要先问一遍"是否确认停止"
+        # 本身就是安全问题。音乐和动作要一起收，只停歌会留下机器人继续跳。
         if action_policy.detect_stop(text):
             if self.music is not None:
                 await self.stop_music("听到停止指令")
@@ -1671,9 +1426,8 @@ class Hub:
                 await self.stop_action("听到停止指令")
             return
 
-        # 配乐播放中只认停止指令：普通说话一律不当作点歌/新动作。
-        # 以前点歌判定在"音乐播放中"之前，麦克风把歌声转成歌词后，一句
-        # "来一首…"就能把正在放的歌切掉 —— 用户听到的就是"随口说句话歌就没了"。
+        # 配乐播放中只认停止指令。麦克风会把歌声转成歌词，里面出现"来一首"
+        # 就把正在放的歌切掉，用户听到的是"随口说句话歌就没了"。
         # 想换歌先说停，再说"唱一首…"。
         if self.music is not None:
             # 音乐播放期间麦克风会把歌声一并收进去，ASR 出来的歌词不该触发任何动作。
@@ -1747,18 +1501,7 @@ class Hub:
         return ok
 
     async def _confirm_by_kws(self, word: str) -> None:
-        """本地 KWS 命中确认词：走和云端判定完全一样的执行路径。
-
-        补一道**否决复核**：KWS 只认字面，"不确认""先别开始""可以吗"
-        里的"确认 / 开始 / 可以"照样会响，而它不看语义。所以命中后先按住
-        `confirm_veto_hold_ms`（默认 0.6 秒），等云端那半句转写回来做复核：
-
-          * 半句里有否定/疑问 → 撤销（按"没听清"处理，用户再说一次即可）；
-          * 半句是肯定的     → 说明整句就是它，**立刻执行**，不必等满；
-          * 一直等不到半句   → 超时按通过（与既定行为一致，不倒退）。
-
-        代价最多 0.6 秒，换掉"喊'不确认'机器人却动了"这条最危险的路径。
-        """
+        """本地关键词可能命中否定句，短暂等待云端转写复核。"""
         pending = self.pending_action
         if pending is None:
             return
@@ -1785,7 +1528,7 @@ class Hub:
                     return
                 break                       # 半句肯定 → 确认无疑，马上执行
             if time.monotonic() >= give_up_at:
-                break                       # 等不到转写：按既定行为执行
+                break                       # 等不到转写，按超时通过
             await asyncio.sleep(0.06)
 
         await self._execute_pending()
@@ -1884,7 +1627,7 @@ class Hub:
         if 0 < wait <= 6.0:
             await asyncio.sleep(wait)
 
-        # 3) 先应一声「好的」，再执行动作；动作全程 = 回答态（dance），
+        # 3) 先应一声「好的」，再执行动作；动作全程是回答态 dance，
         #    动作时长结束后落回倾听（think），期间用户插话 / 模型开口会提前覆盖
         self.set_face("dance", "执行动作")
         await self._play_ack()
@@ -1932,12 +1675,7 @@ class Hub:
             self.set_face("think", "动作结束，回到倾听")
 
     async def _play_dance_music(self) -> dict[str, Any] | None:
-        """播放跳舞背景音乐：配置了曲目才放，播放失败不影响跳舞本身。
-
-        - 没配 / 曲目被删 / 文件缺失 → 安静跳舞，只记日志，不播报；
-        - 跳舞期间若恰好还有别的歌在放（罕见），先停掉再放配乐；
-        - 结束时机交给 _send_stop：自动收尾、语音喊停、机器人离线都会停乐。
-        """
+        """配乐缺失时仍执行跳舞，停止动作时一并收尾。"""
         track_id = str(cfg.get("actions", "dance_music_id", default="") or "").strip()
         if not track_id or self.robot is None:
             return None
@@ -1995,12 +1733,9 @@ class Hub:
         return await self._send_stop(reason)
 
     async def _send_stop(self, reason: str) -> bool:
-        """下发停止：btn_1=1 让状态机从 dance 回到 normal（走路）。
+        """下发停止：btn_1=1 让状态机从 dance 回到 normal。
 
-        跳舞停，配乐也停：背景音乐只挂在跳舞上，自动收尾、
-        语音喊停、机器人离线兜底都会走到这里。quiet=True 是因为喊停的
-        路径在 on_user_utterance 里已经播过"已停止音乐"的对话事件，
-        这里不用再刷一条。
+            quiet=True 给已经播过提示的调用方用，不再刷第二条对话事件。
         """
         stop = action_policy.STOP_ACTION
         self.action_seq += 1
@@ -2031,11 +1766,7 @@ class Hub:
         return True
 
     async def _play_ack(self) -> bool:
-        """执行前应一声「好的」，用当前音色，缓存命中时几乎零延迟。
-
-        没有缓存时**不现场合成**——那要等十几秒，动作会卡住；
-        改成后台补缓存，这一次直接执行动作。
-        """
+        """缺少应答缓存时后台补齐，避免动作等待云端合成。"""
         text = self._ack_text()
         if not text:
             return False
@@ -2055,21 +1786,11 @@ class Hub:
 
     async def _play_prompt(self, text: str, seq: int | None = None,
                            prefix: str = "") -> float:
-        """播报二次确认提示：**必须秒出声**。返回估计播报时长（秒），0 表示没播。
+        """播报确认提示，返回估计时长（秒），0 表示没播。
 
-        以前这里是"缓存没有就现场合成"，而云端合成要新建一路实时会话、按实时节奏
-        喂触发音频、等模型把整句说完，实测 13~28 秒。用户看到"动作请求"那行字之后
-        要干等十几秒才听见提示，确认窗口也被这段等待吃掉了。
-
-        现在的策略：
-          * 命中缓存 → 直接播（唯一的高音质路径）
-          * 未命中   → 云端会话在线时立刻用 `speak_text` 让模型念出来（
-                       和点歌播报同一条通路，200~500ms 出声）；
-                       会话不在线才退回机器人离线 TTS（⚠️ 它的订阅方在 bxi-voice 里，
-                       被停后是哑的，只作最后兜底）。两种都同时后台合成落缓存。
-
-        prefix 非空时（问句场景的「我会的」）按两段缓存拼接播放：
-        安全提示那段和陈述句共用同一份音频，音色一致，也少合成一句长文本。
+            缓存命中直接播；没命中且在会话里就用 speak_text（200~500ms 出声）；
+            都不行才退回机器人离线 TTS，同时后台合成落缓存。prefix 非空时按
+            两段拼接（问句先答「我会的」）。
         """
         if seq is not None and seq != self._prompt_seq:
             return 0.0
@@ -2148,11 +1869,7 @@ class Hub:
         return duration
 
     async def _warm_one(self, provider_id: str, voice: str, text: str) -> bool:
-        """后台合成一句话并落缓存；已有缓存直接返回。
-
-        合成走的是"新建一路实时会话 + 喂触发音频"，一次要几秒到十几秒，
-        所以这里串行化：预热和现场兜底同时开两路只会互相抢额度、双双变慢。
-        """
+        """串行合成短提示，避免预热与现场兜底竞争云端配额。"""
         if greeting_mod.load_prompt(provider_id, voice, text):
             return True
         async with self._synth_lock:
@@ -2163,7 +1880,7 @@ class Hub:
             if not model_cfg.get("api_key"):
                 return False
             try:
-                pcm = await greeting_mod.synth_text(provider_id, model_cfg, text, loose=True)
+                pcm = await greeting_mod.synth_text(provider_id, model_cfg, text)
             except Exception as exc:  # noqa: BLE001
                 self.push_log(f"预生成「{text}」失败（使用时将重试）：{exc}", "warn")
                 return False
@@ -2172,12 +1889,7 @@ class Hub:
             return True
 
     async def _prewarm_prompt(self) -> None:
-        """后台把常用播报都合成好：每个动作的确认词 + 「好的」+「我会的」。
-
-        确认词按动作分开，是为了让用户听清楚"确认执行哪一个"；
-        "你会跳舞吗"这类问句播的是「我会的」+ 同一段安全提示（拼接播放），
-        所以这里只需要多预热一句「我会的」，不用为问句再合成五句长文本。
-        """
+        """不同动作分别缓存确认词，问句共享「我会的」前缀。"""
         conf = self._action_cfg()
         if not conf["enabled"]:
             return
@@ -2200,12 +1912,7 @@ class Hub:
         self.push_log(f"动作播报已就绪（{ready}/{len(texts)} 句）")
 
     async def _warm_on_boot(self) -> None:
-        """进程启动后就把动作播报预生成好。
-
-        以前只在"会话建立后"预热，而一句要几秒到十几秒，用户往往在预热
-        跑完前就说了"跳个舞"，于是又走回现场合成。这套系统是常驻的，
-        启动时把缓存补齐，第一次交互就能命中。
-        """
+        """服务启动时补齐提示缓存，以便首次动作确认能直接播报。"""
         await asyncio.sleep(5.0)
         try:
             # 先加载确认词 KWS（一两秒、纯本地），再去合成播报——
@@ -2218,16 +1925,10 @@ class Hub:
         except Exception as exc:  # noqa: BLE001
             self.push_log(f"启动预生成播报失败（不影响正常使用）：{exc}", "warn")
 
-    # ---------------- 跨网隧道守夜 ----------------
-    # 以前"切到公网后有时连得上、有时一直连不上"的三个来源，都在这里兜住：
-    #   * cloudflared quick tunnel 是个临时进程，网络抖一下就悄悄退出，
-    #     界面上的公网地址还挂着，机器人却再也没法连进来（没人发现）；
-    #   * 控制台重启后 link.mode 还是 public，隧道却没人拉起来，机器人
-    #     手里攥着上一次的旧地址干等；
-    #   * 隧道重启后地址会变，机器人不同步新地址就是白搭。
-    # 现在每 10 秒巡一遍：进程死了或地址探测不通就自动重启隧道
-    # （QUIC 起不来 tunnel.start 内部会自动换 http2），地址变了就把
-    # 新地址同步给机器人，全程不用再人肉重新切一次模式。
+    # 跨网隧道守夜
+    # 公网模式三个坑：quick tunnel 进程会悄悄退出、控制台重启后没人拉起
+    # 隧道、隧道重启后地址会变。每 10 秒巡一遍：进程死或地址不通就重启，
+    # 地址变了同步给机器人。
     TUNNEL_GUARD_INTERVAL = 10.0     # 巡检周期
     TUNNEL_PROBE_TIMEOUT = 8.0       # 每次探测的 HTTP 超时
     TUNNEL_HEAL_GAP = 60.0           # 两次恢复动作最小间隔（别去捶 cloudflared）
@@ -2238,8 +1939,8 @@ class Hub:
         last_heal = 0.0
         last_sync_try = 0.0
         sync_fails = 0   # 连续补同步失败次数（只用来压日志，别刷屏）
-        # 隧道通了但机器人还没拿到新地址（切换时同步失败也会挂上这个标记，
-        # 比如切公网那一刻机器人不在局域网 —— 它一回来就自动补上）
+        # 隧道通了但机器人还没拿到新地址：切公网那一刻它可能不在局域网，
+        # 这个标记留着，一回来就自动补上
         self._tunnel_pending_sync = False
         while True:
             await asyncio.sleep(self.TUNNEL_GUARD_INTERVAL)
@@ -2291,7 +1992,7 @@ class Hub:
                     link = link_resolve()
                     if link["url"]:
                         last_sync_try = time.monotonic()
-                        res = await _sync_robot_server(link["url"], lan_ip=link_sync_lan_ip())
+                        res = await _sync_robot_server(link["url"], lan_ip=link_sync_lan_ip(link))
                         sync = res.get("sync") or {}
                         if sync.get("ok"):
                             self._tunnel_pending_sync = False
@@ -2329,11 +2030,9 @@ class Hub:
         else:
             self.push_log(f"跨网隧道重启失败：{started.get('error') or '未知原因'}，稍后重试", "warn")
 
-    # ---------------- 音乐库 / 语音点歌 ----------------
-    # 链路：用户说"唱首小星星" → music.detect_sing() → music.find() 命中曲库？
-    #   命中 → 解码成 24k PCM，按实时节奏推给机器人扬声器（和模型语音同一条通路）
-    #   未命中 → _sing_with_model()：注册 model-sing 虚拟曲目，让实时语音模型
-    #            本人直接开口唱（豆包 enable_music；不再有本地合成缓存）
+    # 音乐库 / 语音点歌
+    # 命中曲库就解码成 24k PCM 推给扬声器；没命中交给模型本人唱，
+    # 注册一个 model-sing 虚拟曲目复用播放状态。
     MUSIC_CHUNK = 4800        # 100 ms @ 24 kHz / 单声道 / 16 bit
 
     def _music_cfg(self) -> dict[str, Any]:
@@ -2344,31 +2043,17 @@ class Hub:
         }
 
     def _audit_music(self, item: dict[str, Any]) -> None:
-        """点歌审计：一行一条 JSON，落在 data/music.jsonl。"""
+        """点歌审计：一行一条 JSON，落在 data/music.jsonl，异步写。"""
         _audit.write(MUSIC_LOG, item)
 
     async def _speak_local(self, text: str, tag: str = "music",
                            wait: bool = True, clear_gate: bool = False) -> float:
-        """播报一句话（点歌 / 音乐场景专用）。返回估计时长。
+        """播报一句话（点歌 / 音乐场景），返回估计时长。
 
-        机器人原厂离线 TTS（/tts/say 的订阅方在 bxi-voice 里）被停掉后
-        `say` 就成了"有字无声"——点歌播报只出字不出声。改走豆包官方
-        speech_text_buffer 通道（speak_text）：直接指定文本让模型用当前音色
-        说出来，音频走它自己的下行通路，和欢迎语/确认提示同一条扬声器链路，
-        已实测可用（probe_speak_text_live.py）。会话不在线时退回 `say`
-        （TTS 节点若哪天恢复仍可用）。
-
-        防回授静音窗必须保留：播报期间把上行替换成静音，否则模型会把自己
-        播的话转写成"用户输入"——播报词里有"唱歌"，不静音会连环触发点歌。
-        和旧实现的两个区别：
-          * **下行不闸**——模型的音频就是这句播报本身，闸了就没声了；
-          * 静音窗多留 0.8s 富余，播完 agent 的 playback_done 会把它收口。
-
-        clear_gate：`_down_gate_until` 以前同时承担"必须继续闭闸"
-        和"立刻开闸"两种相反语义 —— `_answer_weather` 用 max() 铺 5 秒闸门，
-        紧接着这里的 min(..., now) 把它清成立即开闸，天气链路的"压制模型抢答"
-        实际只覆盖取数那几秒。现在**只有调用方明确要求时**才清闸
-        （点歌/确认提示这类"播报本身就是模型音频"的路径），天气链路不再被清。
+            走 speak_text，音频从正常下行出声；会话不在线才退回 /tts/say。
+            播报期间上行换成静音，否则模型会把自己的话转写成用户输入——
+            播报词里有"唱歌"，不静音会连环触发点歌。clear_gate 只在"播报本身
+            就是模型音频"的路径上清闸，天气链路的闸门不受影响。
         """
         text = (text or "").strip()
         if not text or self.robot is None:
@@ -2407,7 +2092,7 @@ class Hub:
             await asyncio.sleep(duration)
         return duration
 
-    # ---------------- 天气 ----------------
+    # 天气
     def _weather_cfg(self) -> dict[str, Any]:
         return {
             "enabled": bool(cfg.get("weather", "enabled", default=True)),
@@ -2415,12 +2100,7 @@ class Hub:
         }
 
     def _should_preempt_weather(self, text: str) -> bool:
-        """半句转写就看出在问天气？
-
-        端到端模型自己也在听同一路麦克风。它没有实时天气数据，先开口就是
-        "今天天气挺好的"这类凭感觉的回答；等我们拿到 final 再打断，用户听到的
-        就是"先说错、再纠正"。所以和点歌一样，半句就先把下行压住。
-        """
+        """在收到完整转写前抑制模型回答，以免其先播出未经查询的天气。"""
         if self._weather_preempt_done:
             return False
         if self.state != "live" or self.session is None:
@@ -2433,12 +2113,7 @@ class Hub:
         return weather_mod.detect(text) is not None
 
     async def _preempt_weather_reply(self, text: str) -> None:
-        """天气预判：让模型这一轮别出声。
-
-        和点歌预判的区别：这里不做"半句兜底"。真等不到 final，模型自己答一句
-        也只是不够准，不会有副作用；点歌那边等不到 final 会让整轮对话消失，
-        所以才需要 safety net。
-        """
+        """天气预判只抑制当前回复，等待完整转写再查询。"""
         if self._weather_preempt_done:
             return
         self._weather_preempt_done = True
@@ -2490,7 +2165,7 @@ class Hub:
         return res
 
     def _should_preempt_music(self, text: str) -> bool:
-        """半句转写就值得先压住模型吗？（详见 music.preempt_hint）"""
+        """半句转写就值得先压住模型吗，判定见 music.preempt_hint。"""
         if self._preempt_done:
             return False
         if self.state != "live" or self.session is None:
@@ -2502,22 +2177,12 @@ class Hub:
         return music_mod.preempt_hint(text)
 
     async def _preempt_music_reply(self, text: str) -> None:
-        """点歌预判：先让模型闭嘴，别让它抢在点歌播报前面唱两句。
-
-        为什么需要预判：模型和我们听的是同一路麦克风，"唱一首恭喜发财"
-        它自己也听见了；开着 enable_music 时它会**立刻开唱**，音频比云端
-        转写先到机器人扬声器，等我们拿到 final 再 _hush()，用户听到的就是
-        "机器人先回答/先唱一句 → 突然被打断 → 点歌播报"。
-
-        所以这里不等 final：流式转写里一出现点歌触发词（"唱一首""放一下"
-        "来一首"…）就先压住下行 0.6 秒 + 清掉机器人播放缓冲，
-        真正定案仍然交给 final（_handle_sing），误判时只是这一轮少说一句话。
-        """
+        """点歌转写未完成时先暂停模型下行，防止模型提前开唱。"""
         if self._preempt_done:
             return
         self._preempt_done = True
         self._preempt_keep_buf = True
-        self._preempt_keep_at = time.monotonic()   # / B6：给 keep 标志加时效
+        self._preempt_keep_at = time.monotonic()   # 给 keep 标志加时效
         self._preempt_pending = True
         self._preempt_fired = False
         heard = (text or "").strip().replace("\n", " ")[-16:]
@@ -2526,17 +2191,7 @@ class Hub:
         spawn(self._preempt_safety_net(), name="preempt-net")
 
     async def _preempt_safety_net(self) -> None:
-        """预判之后一直等不到 final，就用已听到的半句直接点歌。
-
-        为什么要这一层：预判会 `response.cancel` 打断模型这一轮，万一云端把
-        **整个回合**（连输入转写一起）都收掉了，final 就永远不来了——
-        用户听到的是"话被掐断、然后没动静"。这时候拿缓冲里的半句自己定案，
-        宁可歌名短一截（匹配不上就走模型直接唱），也不能让这一轮凭空消失。
-
-        判定用"转写停了一会儿"而不是固定 2.5 秒：用户可能在中途停一下
-        （"唱一首……恭喜发财"），一拍到时间就抢跑会点错歌。
-        转写 1.2 秒没有新增 = 这句话说完了；最多等 5 秒。
-        """
+        """模型取消可能丢失 final，转写停顿后允许用已收到的点歌文本。"""
         deadline = time.monotonic() + 5.0
         last_text = self._speech_buf
         last_change = time.monotonic()
@@ -2561,7 +2216,7 @@ class Hub:
             return
         self.push_log(f"未等到最终转写，按已识别内容「{text}」执行点歌")
         self._preempt_fired = True
-        self._preempt_fired_at = time.monotonic()   # / B5：只对这一轮有效
+        self._preempt_fired_at = time.monotonic()   # 只对这一轮有效
         await self._handle_sing(intent)
 
     async def _handle_sing(self, intent: dict[str, Any]) -> dict[str, Any]:
@@ -2590,11 +2245,8 @@ class Hub:
             await self._speak_local(text, clear_gate=True)
             return {"mode": "question", "query": query, "message": text}
 
-        # query 为空 = "随便来一首"。以前拿空串去 find() 必然不命中，
-        # 于是永远走 _sing_with_model("")（标题兜底成"小星星"），pick_default()
-        # 只有 /api/music/play 在用 —— 与 docstring 和"曲库优先"的产品逻辑矛盾。
-        # 现在空 query 直接从曲库挑一首（播放次数最多 → 最新），仍保持
-        # "曲库优先、未命中才让模型唱"。
+        # query 为空 = "随便来一首"，直接从曲库挑（播放次数最多 → 最新），
+        # 不能拿空串去 find()，那样必然不命中，最后总是让模型唱。
         if query:
             hit = music_mod.find(query)
         else:
@@ -2666,24 +2318,7 @@ class Hub:
         return await self._sing_with_model(query, score=hit.get("score"))
 
     async def _sing_with_model(self, query: str, score: float | None = None) -> dict[str, Any]:
-        """曲库未命中：把"唱歌"交给实时语音模型本人。
-
-        为什么不需要注入文本：模型和转写走的是同一路麦克风音频，
-        "唱一首小星星"这句话它自己也听见了。开启 enable_music（doubao.py
-        的 session.create 扩展）后，它被要求唱歌时会真的带旋律开口，
-        这里注入反而多余，还会和它正在生成的回复打架。
-
-        这里只做三件事：
-          1. 注册一个"虚拟曲目"（source=model-sing）——停止词打断、
-             歌词转写忽略、前端"正在播放"条全部照旧复用；
-          2. 演唱期间把麦克风上行替换成静音（audio 事件里滚动续窗）：
-             歌声从扬声器回授进麦克风，模型容易把自己唱的歌当成
-             "有人在唱"而停下来评论，静音上行就唱得完整；
-          3. 模型这轮说完（turn_done）后收掉虚拟曲目、放开上行。
-
-        会话不在线或不是豆包时退化为离线 TTS 说明（千问侧唱歌能力未验证，
-        不硬唱；豆包会话没建立时也没有"模型本人"可唱）。
-        """
+        """实时模型已经收到麦克风输入；演唱期间送静音帧以防回授。"""
         provider_id, _model_cfg, voice = self._model_identity()
         title = query or "小星星"
         if self.session is None or self.state != "live" or provider_id != "doubao":
@@ -2754,11 +2389,7 @@ class Hub:
             task.cancel()
 
     async def _sing_watchdog(self, seq: int) -> None:
-        """model-sing 的兜底收尾。
-
-        正常收尾仍然交给 turn_done；这里只处理"云端不再发结束事件"的情况：
-        最长 90 秒，或最后一段音频之后 10 秒没有新音频。
-        """
+        """云端缺少 turn_done 时，按演唱时长和最后一帧音频收尾。"""
         try:
             while True:
                 await asyncio.sleep(1.0)
@@ -2825,19 +2456,7 @@ class Hub:
         self.set_face("dance", "音乐播放")
 
     async def _music_barge_in(self, word: str = "") -> None:
-        """音乐播放中听到"停止"类指令：停歌 + 停动作，切回倾听模式。
-
-        处理顺序有讲究：
-          1. 先停音乐——清掉机器人端播放缓冲，把扬声器让出来；
-          2. 再把动作一起收掉。以前这条路径只停歌，跳舞配乐里喊
-             "停一下"会出现"歌停了、机器人还在跳"，得再喊一次才停；
-          3. 再 interrupt 模型——放歌期间模型一直听着"歌词"，很可能正在
-             生成一段莫名其妙的回应，不打断就会和用户抢话；
-          4. 表情切聆听 + 广播 speech_started，前端把还没定稿的气泡收尾，
-             视觉上回到"在听你说话"的状态。
-        歌声引发的 ASR 误转写会停在对话记录里（"音乐播放中，忽略这句"），
-        用户接下来说的话走正常对话流程。
-        """
+        """跳舞配乐被打断时，动作与音乐一并停止。"""
         stopped = await self.stop_music(f"听到「{word}」" if word else "听到停止指令")
         if not stopped:
             self._barge_lock = False
@@ -2861,12 +2480,7 @@ class Hub:
     async def play_track(self, track: dict[str, Any], reason: str = "",
                          announce: bool | None = None,
                          announce_text: str | None = None) -> dict[str, Any]:
-        """播放音乐库里的曲目（界面"试听"和语音点歌共用）。
-
-        announce_text：播报文案。语音点歌是"机器人唱歌"的场景，说
-        "为您播放"不像话，调用方传"给您唱一首《…》"；不传走默认的
-        "好的，为你播放{title}，{artist}"（界面试听等播放器场景）。
-        """
+        """界面试听和语音点歌共用播放流程，调用方可指定开场播报。"""
         if self.robot is None:
             return {"ok": False, "error": "机器人未连接，无法播放"}
         if self.music is not None:
@@ -2962,7 +2576,7 @@ class Hub:
         """立即停止音乐：取消推流 + 让机器人清空播放缓冲。"""
         task, self.music_task = self.music_task, None
         item, self.music = self.music, None
-        self._cancel_sing_guard()        # / B4：停歌/停唱时看门狗一起收
+        self._cancel_sing_guard()        # 停歌/停唱时看门狗一起收
         self._down_gate_until = time.monotonic()
         # 模型演唱期间上行是静音窗：停止时立刻收口，把麦克风还给用户
         self._greet_mute_until = min(self._greet_mute_until, time.monotonic() + 0.2)
@@ -2992,21 +2606,11 @@ class Hub:
         await self.push_state()
         return True
 
-    # _prewarm_sing 已随"小纤音色演唱缓存"一并退役——
-    # 曲库未命中改为实时模型直接开口唱，无需任何预生成。
-
-    # ---------------- 会话编排 ----------------
+    # 会话编排
     MAX_UP_FAILS = 20      # 上行连续失败多少次就结束会话
 
     async def _pump_audio(self, session: Any) -> None:
-        """上行发送循环。
-
-        以前单帧 send_audio 抛异常就 return：上行管道自此**永久中断**，
-        只留一行 warn 日志，UI 上 up_backlog 会一直涨但没人看，只能手点
-        关闭/开启才能恢复。现在偶发失败继续发，连续失败 MAX_UP_FAILS 次
-        就主动 end_session，交给上层（免唤醒保活 / 下一次唤醒）重建。
-        队列策略（丢旧留新）没有动。
-        """
+        """连续发送失败才结束会话，单帧失败留给下一帧恢复。"""
         fails = 0
         try:
             while True:
@@ -3037,14 +2641,7 @@ class Hub:
             raise
 
     async def start_session(self, reason: str = "") -> None:
-        """建立会话；只在"检查 + 占位"时持锁。
-
-        以前全程持 self._lock，包括最长 35 秒的 session.connect()：期间
-        end_session（关闭语音、切模型、机器人掉线、tick 静默超时）全部排队，
-        HTTP 请求也跟着挂住。现在握手在锁外，用 _connecting 防重入、
-        _session_epoch 判断"握手期间是否已经被要求结束"。
-        红线不变：同一时刻只允许一个会话。
-        """
+        """只在检查和占位时持锁，慢速握手期间仍可关闭语音或切换模型。"""
         async with self._lock:
             if self.session is not None or self._connecting:
                 return
@@ -3188,7 +2785,7 @@ class Hub:
             # 静音窗同步收口，等唤醒期间麦克风保持灵敏（唤醒词还能听见）
             if self.music is not None and self.music.get("source") == "model-sing":
                 self.music = None
-                self._cancel_sing_guard()     # / B4：会话没了，看门狗一起收
+                self._cancel_sing_guard()     # 会话没了，看门狗一起收
                 self._greet_mute_until = min(self._greet_mute_until, time.monotonic() + 0.2)
                 self._stop_kw.reset()
                 self._barge_lock = False
@@ -3217,11 +2814,7 @@ class Hub:
                 self._up_queue.get_nowait()
 
     def _no_robot_reason(self) -> str:
-        """开不了语音时，把"为什么"说到能照着做。
-
-        多台机器人共存时，只说"机器人未连接"会误导人：另一台明明在线，
-        用户会以为是网络故障，实际是没切换过去。
-        """
+        """区分当前机器人掉线与其他设备在线，便于用户切换选中设备。"""
         payload = self.robots_payload()
         name = payload.get("current_name") or ""
         if self.current_key and self._robots.count() > 0:
@@ -3289,7 +2882,7 @@ class Hub:
         self.push_chat_event("语音已关闭")
         return {"ok": True, "state": self.snapshot()}
 
-    # ---------------- 模型事件 ----------------
+    # 模型事件
     async def on_session_event(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
 
@@ -3324,7 +2917,7 @@ class Hub:
                 # 看门狗据此判断"最后一段音频之后多久没声音"
                 self._sing_heard = True
                 self._sing_last_audio = time.monotonic()
-            # 模型开始出声：进入回答态
+            # 模型开始出声：机器人说话 = dance
             self.set_face("dance", "模型回答中")
             self.spk_level = max(audio_utils.peak(pcm), self.spk_level * 0.6)
             await self.send_robot(pcm)
@@ -3404,25 +2997,22 @@ class Hub:
 
         if kind == "speech_started":
             self._last_user_activity = time.monotonic()
-            # 新一句开始：点歌 / 天气预判重新起算
+            # 新一句开始，点歌和天气预判重新起算
             self._preempt_done = False
             self._preempt_pending = False
             self._weather_preempt_done = False
             if self.music is not None:
-                # 音乐正放着：这里的 speech_started 多半是扬声器回采或 VAD 尾事件，
-                # 一旦按"用户插话"处理就会 flush 掉正在放的音乐（以前会突然静音）。
+                # 音乐正放着：这里的 speech_started 多半是回采或 VAD 尾事件，
+                # 按"用户插话"处理会把正在放的歌 flush 掉。
                 return
             # 新一句开始：上一句若只来了 delta，先补进记录再往下走
             self._flush_speech_buf()
             if time.monotonic() < self._greet_mute_until:
-                # 扬声器上正放着欢迎语或动作确认提示。这时的 speech_started
-                # 多半是回采、或者上一句"你会跳舞吗"的 VAD 尾事件（事件比
-                # final 转写晚到几百毫秒）。以前这里无条件 flush，结果
-                # 播报刚念出"我会的"就被掐断，后半句和安全提示全丢了。
-                # 播报期间上行本来就是静音帧，真插话也传不上去，
-                # 所以这里直接忽略，让提示完整说完。
+                # 播报期间的 speech_started 多半是回采或上一句的 VAD 尾事件。
+                # 上行本来就是静音帧，真插话也传不上去，直接忽略让提示说完；
+                # 无条件 flush 会把"我会的"后半句和安全提示一起掐掉。
                 return
-            # 用户开口：进入倾听态（规则：倾听 = think；打断播报时也靠这一步）
+            # 用户开口：倾听 = think，打断播报也走这一步
             self.set_face("think", "用户开口")
             # 用户插话：立刻清空机器人端播放缓冲，避免"抢话"重叠
             await self.send_robot({"type": "flush"})
@@ -3447,11 +3037,7 @@ class Hub:
 
         if kind == "turn_done":
             self._last_user_activity = time.monotonic()
-            # 一轮结束：若整轮都没等到 final 转写，用累积的 delta 兜底落档。
-            # 点歌预判打断的那一轮例外——用户还在说，等人说完的 final 再落档，
-            # 否则对话里会留一句被切断的半句（"唱一首恭"）。
-            # keep 标志加 10 秒时效。那一轮若没有 turn_done（被打断/
-            # 取消），下一次 turn_done 会跳过 flush，白白丢掉一句用户话语的落档。
+            # 被打断的点歌保留转写等待 final；超过十秒未收尾时恢复常规归档。
             if self._preempt_keep_buf and (
                 time.monotonic() - self._preempt_keep_at < 10.0
             ):
@@ -3521,15 +3107,13 @@ class Hub:
         if kind == "log":
             self.push_log(f"模型：{event.get('message', '')}")
 
-    # ---------------- 周期任务 ----------------
+    # 周期任务
     async def tick_loop(self) -> None:
         tick = 0
         while True:
             await asyncio.sleep(0.04)
             tick += 1
             if self.consoles and tick % 2 == 0:
-                # wave 每 2 个 tick 推一次（20 次/秒，原来 25 次/秒），
-                # 去掉恒为真的 `tick % 1 == 0` 死条件。
                 await self.broadcast({
                     "t": "wave",
                     "data": {
@@ -3542,25 +3126,16 @@ class Hub:
             self.spk_level *= 0.72
             if tick % 25 == 0:
                 now = time.monotonic()
-                # 二次确认超时：即使没人说话也要自己作废，不能一直挂着
                 if self.pending_action is not None and now > self.pending_action["deadline"]:
                     self._cancel_pending("超过确认时限")
-                # think 就是倾听常态脸，不再需要"思考超时回落"；
-                # 模型没回 / 网络断了屏上也一直是倾听该有的表情
                 timeout = int(cfg.get("session", "idle_timeout_s", default=30) or 0)
                 hands_free = self._hands_free()
                 if self.state == "live" and timeout > 0 and not hands_free:
-                    # 免唤醒模式**不自动收起**：用户要的就是"一直醒着"，
-                    # 静默一会儿就把会话关了，下一次说话又要等重建——体验是断的
+                    # 免唤醒模式跨空闲时段保持会话。
                     idle = time.monotonic() - self._last_user_activity
                     if idle > timeout:
                         await self.end_session(f"静默 {timeout} 秒自动收起")
-                # 唤醒词模式也要能从 error 回来。
-                # start_session 失败会把状态钉在 error，而 on_mic_frame 只在
-                # listening 时才喂唤醒词 —— 一次网络抖动之后唤醒词彻底失效，
-                # 只能手点"关闭/开启实时语音"。这里回到 listening 允许再次唤醒，
-                # 并用 _wake_retry_at 让连续失败之间至少隔 8 秒。
-                # 免唤醒模式有它自己的退避重建（_hf_retry_at），不受影响。
+                # 唤醒失败后退避重试，免唤醒使用独立的重连时间。
                 if (
                     self.enabled and not hands_free and self.robot is not None
                     and self.state == "error" and self.session is None
@@ -3571,8 +3146,6 @@ class Hub:
                     self.push_log(
                         "会话建立失败，已恢复待唤醒状态，可重新唤醒", "warn",
                     )
-                # 免唤醒保活：会话被云端关闭 / 建立失败 / 用户说完结束语，
-                # 都在这里自动重建，永远是"已唤醒"状态
                 if self.enabled and hands_free and self.robot is not None:
                     if self.session is None and self.state in ("listening", "error"):
                         if now >= self._hf_retry_at:
@@ -3593,12 +3166,14 @@ hub = Hub()
 @app.on_event("startup")
 async def _startup() -> None:
     hub._tick = spawn(hub.tick_loop(), name="tick")
+    hub._tls_monitor = spawn(
+        tlsinfo.monitor(lambda: netlink.lan_tls_conf(link_lan_conf()), hub.push_state),
+        name="lan-tls",
+    )
     hub._boot_warm = spawn(hub._warm_on_boot(), name="boot-warm")
-    # 公网模式守夜 —— 隧道死了自动拉、地址变了自动同步（详见 _tunnel_watchdog）
     hub._tunnel_guard = spawn(hub._tunnel_watchdog(), name="tunnel-guard")
-    # 欢迎语落盘前用它复检"当前生效的模型/音色/文本"
     greeting_mod.set_key_hook(hub._greeting_key)
-    # service.log 里可能留着历史明文令牌，权限收到当前用户
+    # 服务日志中可能包含本机设备与连接信息。
     harden_file(BASE_DIR / "data" / "service.log")
     port = cfg.get("server", "port", default=8770)
     token = current_token()
@@ -3606,7 +3181,7 @@ async def _startup() -> None:
     print(bar)
     print(f"  实时语音控制台   http://127.0.0.1:{port}")
     if cfg.token_rotated:
-        print("  已生成新的访问令牌（旧的弱口令/默认值已作废）")
+        print("  已为本机生成访问令牌")
     print(f"  访问令牌: {_mask_token(token)}")
     print("  完整值见启动器令牌页，或 data/config.json 的 server.token")
     print(bar)
@@ -3615,7 +3190,7 @@ async def _startup() -> None:
 @app.on_event("shutdown")
 async def _shutdown() -> None:
     for task in (getattr(hub, "_boot_warm", None), getattr(hub, "_tunnel_guard", None),
-                 hub._prompt_warm_task):
+                 getattr(hub, "_tls_monitor", None), hub._prompt_warm_task):
         if task is not None and not task.done():
             task.cancel()
     await hub.stop_music("进程退出", quiet=True)
@@ -3630,7 +3205,6 @@ async def _shutdown() -> None:
         _audit.stop()
 
 
-# ---------------- HTTP 接口 ----------------
 def mask_key(value: str) -> str:
     if not value:
         return ""
@@ -3640,15 +3214,10 @@ def mask_key(value: str) -> str:
 
 
 async def _json_body(request: Request) -> dict[str, Any]:
-    """读 JSON 请求体，非法 JSON / 非对象一律 400。
-
-    以前 8 个接口直接 `await request.json()`：body 不是合法 JSON（或不是
-    dict）时抛异常 → FastAPI 返回 500，前端只看到"服务器错误"。
-    统一走这里，照抄 /api/region 等已经写对的兜底思路。
-    """
+    """请求必须是 JSON 对象，解析失败统一返回 HTTP 400。"""
     try:
         body = await request.json()
-    except Exception as exc:  # noqa: BLE001
+    except (ValueError, UnicodeError) as exc:
         raise HTTPException(status_code=400, detail="请求体不是合法 JSON") from exc
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
@@ -3656,12 +3225,7 @@ async def _json_body(request: Request) -> dict[str, Any]:
 
 
 async def _read_body_limited(request: Request, limit: int) -> bytes | None:
-    """流式读请求体并累计上限，超限返回 None。
-
-    以前是 `await request.body()` 把整个请求体读进内存**之后**才校验大小：
-    认证用户（或通过隧道进来的会话）发一个几百 MB 的 body 就能把进程打爆。
-    这里先看 Content-Length，再按块读、边读边计数。
-    """
+    """分块累计实际大小，支持没有 Content-Length 的上传。"""
     declared = request.headers.get("content-length")
     if declared:
         try:
@@ -3683,7 +3247,7 @@ async def _read_body_limited(request: Request, limit: int) -> bytes | None:
 
 def public_config() -> dict[str, Any]:
     data = cfg.snapshot()
-    for name, model in list((data.get("models") or {}).items()):
+    for model in (data.get("models") or {}).values():
         if isinstance(model, dict) and "api_key" in model:
             model["api_key_masked"] = mask_key(model.get("api_key", ""))
             model["has_key"] = bool(model.get("api_key"))
@@ -3714,14 +3278,12 @@ async def api_bootstrap() -> JSONResponse:
     })
 
 
-def _clean_wake(wake: dict[str, Any]) -> dict[str, Any]:
-    """唤醒词统一收口：去重去空白、开关由词表推导、阈值夹到 0.05~0.5。
+WAKE_THRESHOLD_STEP = 0.05
+WAKE_THRESHOLD_MAX = 0.5
 
-    界面上已经没有「唤醒词总开关」了——有词就判唤醒，没词只能走免唤醒。
-    两个开关（wake.enabled 与 wake.hands_free）同时存在只会互相打架：
-    把唤醒词关掉后点开语音，实际行为就是进免唤醒，和顶栏那个按钮一模一样。
-    阈值上限也从 0.9 收到 0.5：再往上基本喊不醒，现场只会以为"坏了"。
-    """
+
+def _clean_wake(wake: dict[str, Any]) -> dict[str, Any]:
+    """根据词表设置启用状态，并按界面灵敏度刻度对齐阈值。"""
     if "words" in wake:
         words: list[str] = []
         for raw in wake.get("words") or []:
@@ -3735,8 +3297,8 @@ def _clean_wake(wake: dict[str, Any]) -> dict[str, Any]:
             th = float(wake.get("threshold"))
         except (TypeError, ValueError):
             th = float(cfg.get("wake", "threshold", default=0.1) or 0.1)
-        th = round(th / 0.05) * 0.05
-        wake["threshold"] = round(min(0.5, max(0.05, th)), 2)
+        th = round(th / WAKE_THRESHOLD_STEP) * WAKE_THRESHOLD_STEP
+        wake["threshold"] = round(min(WAKE_THRESHOLD_MAX, max(WAKE_THRESHOLD_STEP, th)), 2)
     return wake
 
 
@@ -3778,10 +3340,8 @@ def _save_config_patch(patch: dict[str, Any]) -> None:
         threshold=wake_cfg.get("threshold", 0.25),
         score=wake_cfg.get("score", 1.5),
     )
-    # 确认词 / 停止词也一起重载。两份词表各有独立的 keywords 文件
-    # （keywords_confirm.txt / keywords_stop.txt），互不覆盖；以前只重载唤醒词，
-    # 用户改完确认词以为立刻生效，实际要重启进程。
-    # 只在词表/阈值真的变了时重建，避免"保存天气设置"也把 KWS 打回未就绪。
+    # 确认词、停止词各有独立的 keywords 文件，保存后一起重载；
+    # 只在词表或阈值真的变了时重建，免得保存天气设置也把 KWS 打回未就绪。
     actions_cfg = cfg.get("actions", default={}) or {}
     confirm_words = list(actions_cfg.get("confirm_words") or CONFIRM_KWS_ALL)
     confirm_threshold = float(actions_cfg.get("confirm_threshold", 0.3) or 0.3)
@@ -3836,7 +3396,6 @@ async def api_config(request: Request) -> JSONResponse:
                 return JSONResponse({"ok": False, "error": problem}, status_code=400)
             link_patch["mode"] = mode
         link_patch.pop("lan", None)
-    # 令牌只能走 /api/auth/rotate 轮换，普通配置保存不允许覆盖
     _save_config_patch(patch)
     new_host = str(cfg.get("robot", "host", default="") or "")
     if new_host != old_host:
@@ -3848,14 +3407,14 @@ async def api_config(request: Request) -> JSONResponse:
 
 @app.post("/api/actions/dance-music")
 async def api_dance_music(request: Request) -> JSONResponse:
-    """设置跳舞背景音乐。
+    """设置跳舞背景音乐，只挂在"跳舞"这支动作上。
 
     body: {"track_id": "mxxxxxx"}   空串 = 不配音乐
     保存即生效，下一次确认跳舞就会自动带上这首曲子。
     """
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001
+    except (ValueError, UnicodeError):
         body = {}
     track_id = str(body.get("track_id") or "").strip()
     title = ""
@@ -3875,7 +3434,6 @@ async def api_dance_music(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "track_id": track_id, "title": title})
 
 
-# ---------------- 地区与天气 ----------------
 @app.get("/api/region")
 async def api_region() -> JSONResponse:
     """当前地区 + 天气缓存状态（页面打开时渲染栏目用）。"""
@@ -3887,7 +3445,7 @@ async def api_region_save(request: Request) -> JSONResponse:
     """保存地区：清坐标 → 重新地理编码 → 写 config.json → 立刻试取一次天气。"""
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001
+    except (ValueError, UnicodeError):
         body = {}
     res = await asyncio.to_thread(weather_mod.set_region, body)
     region = res.get("region") or {}
@@ -3911,9 +3469,8 @@ async def api_region_locate() -> JSONResponse:
 async def api_weather(refresh: int = 0, source: str = "") -> JSONResponse:
     """当前地区的天气（带缓存）。refresh=1 强制联网再取一次。
 
-    source 是"这一次按哪个源取"。界面上的「立即刷新」会把下拉里当前
-    选中的源带过来，不必先保存设置——以前固定读已保存的配置，选了 wttr.in
-    再刷新，看到的还是 open-meteo，像是按钮没反应。
+    source 是这一次按哪个源取：界面的「立即刷新」把下拉里选中的源带过来，
+    不必先保存设置，否则选了 wttr.in 再刷新，看到的还是 open-meteo。
     """
     data, err = await asyncio.to_thread(
         weather_mod.fetch, bool(refresh), source or None
@@ -3937,7 +3494,7 @@ async def api_weather_speak(request: Request) -> JSONResponse:
     """让小纤把天气念一遍：和语音链路共用 _answer_weather 这一条通道。"""
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001
+    except (ValueError, UnicodeError):
         body = {}
     text = str(body.get("text") or "").strip()
     intent = weather_mod.detect(text) or weather_mod.detect("今天天气怎么样")
@@ -3953,7 +3510,7 @@ async def api_weather_speak(request: Request) -> JSONResponse:
     })
 
 
-# ---------------- 模型切换耗时预估 ----------------
+# 模型切换耗时预估
 def _switch_preview(patch: dict[str, Any]) -> dict[str, Any]:
     """只看待保存的 patch、不落盘：这次切换到底动了什么。"""
     models_before = cfg.snapshot().get("models") or {}
@@ -3989,7 +3546,7 @@ async def api_models_estimate(request: Request) -> JSONResponse:
     """切换前估算耗时：分项 + 区间，历史样本越多越准。不写配置。"""
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001
+    except (ValueError, UnicodeError):
         body = {}
     diff = _switch_preview(body)
     plan = switchplan.estimate(
@@ -4012,10 +3569,10 @@ async def api_models_estimate(request: Request) -> JSONResponse:
 
 @app.post("/api/models/apply")
 async def api_models_apply(request: Request) -> JSONResponse:
-    """保存配置并自动完成"切换模型"全流程。
+    """保存配置并切换模型。
 
-    步骤：保存 → 结束旧模型会话（若在对话中）→ 模型/音色变化时重新生成
-    欢迎语（约 10~20 秒）→ 若原本在对话中，立即用新模型重建会话。
+        步骤：保存 → 结束旧会话 → 模型或音色变了就重新生成欢迎语（十几秒）
+        → 原本在对话中就立刻用新配置重建会话。
     """
     body = await _json_body(request)
     t0 = time.monotonic()          # 计时用：这次切换用户实际等了多久
@@ -4123,8 +3680,6 @@ async def api_models_apply(request: Request) -> JSONResponse:
         "provider_changed": provider_changed,
         "voice_changed": voice_changed,
         "persona_changed": persona_changed,
-        # 旧字段名保留一个版本，避免老前端读到 undefined
-        "instructions_changed": persona_changed,
         "steps": steps,
         "greeting": greeting_meta or greeting_mod.cache_info(),
         "elapsed_ms": elapsed_ms,
@@ -4133,7 +3688,7 @@ async def api_models_apply(request: Request) -> JSONResponse:
     })
 
 
-# ---------------- QA 资料接口 ----------------
+# QA 资料接口
 async def _qa_summarize_task(doc_id: str, name: str) -> None:
     try:
         result = await qa.summarize(doc_id)
@@ -4224,7 +3779,7 @@ async def api_qa_delete(doc_id: str) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
-# ---------------- 音乐库接口 ----------------
+# 音乐库接口
 def _music_payload() -> dict[str, Any]:
     """列表页要的全部信息：曲目、统计、匹配规则。"""
     return {
@@ -4318,7 +3873,7 @@ async def api_music_update(track_id: str, request: Request) -> JSONResponse:
 async def api_music_play(request: Request) -> JSONResponse:
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001
+    except (ValueError, UnicodeError):
         body = {}
     track_id = str(body.get("id") or "")
     if track_id:
@@ -4339,13 +3894,9 @@ async def api_music_stop() -> JSONResponse:
     return JSONResponse({"ok": True, "stopped": stopped, "state": hub.music_snapshot()})
 
 
-# ---------------------------------------------------------------------------
 # 系统文件夹选择器
-#   浏览器拿不到文件夹的绝对路径，选目录只能由本机进程弹窗完成。
-#   放在子进程里跑：Tk 在非主线程里容易和事件循环互相卡住，隔离出去最省事，
-#   超时也能直接把窗口收掉。界面只负责把返回值填进输入框，真正切换目录
-#   仍然走 /api/music/dir —— 选错可以改，不会一动就去搬文件。
-# ---------------------------------------------------------------------------
+#   浏览器拿不到绝对路径，只能本机弹窗。Tk 放子进程里跑，避免和事件循环
+#   互相卡住；选完只填输入框，真正切目录仍走 /api/music/dir。
 _PICK_DIR_SCRIPT = r"""
 import json
 import os
@@ -4484,14 +4035,14 @@ async def api_music_cache_clear() -> JSONResponse:
 
 @app.post("/api/music/sing")
 async def api_music_sing(request: Request) -> JSONResponse:
-    """点歌测试：把一句话按语音链路的同一套逻辑走一遍（不喊唤醒词）。
+    """点歌直调：把一句话按语音链路的同一套逻辑走一遍（不喊唤醒词）。
 
     body: {"text": "唱一首小星星"}   按点歌意图处理；听不出意图就返回原因
           {"force_sing": true, "query": "小星星"}  跳过曲库，让实时语音模型直接唱
     """
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001
+    except (ValueError, UnicodeError):
         body = {}
 
     if body.get("force_sing"):
@@ -4555,19 +4106,14 @@ async def api_toggle() -> JSONResponse:
 
 @app.post("/api/voice/hands-free")
 async def api_hands_free(request: Request) -> JSONResponse:
-    """免唤醒开关：不用唤醒词，始终保持已唤醒的会话。
+    """免唤醒开关。
 
-    * 打开：落盘 `wake.hands_free`；语音已开启就立刻建会话（不播欢迎语——
-      免唤醒是"一直在对话"，每次唤醒都念欢迎语反而吵）；
-      语音没开就只记配置，下次「开启实时语音」直接进对话。
-    * 关闭：落盘；正在进行的会话结束，回到等唤醒词的状态。
-
-    欢迎语：免唤醒打开时**不播**，但它仍然是"唤醒"流程的一部分，
-    所以只跳过播报，不动 greeting 配置。
+        打开时立刻建会话但不播欢迎语（免唤醒是"一直在对话"，每次都念反而吵）；
+        关闭时会话结束，回到等唤醒词。
     """
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001
+    except (ValueError, UnicodeError):
         body = {}
     on = bool(body.get("on"))
     cfg.update({"wake": {"hands_free": on}})
@@ -4651,8 +4197,8 @@ async def api_test(request: Request) -> JSONResponse:
         hub.push_log(f"{provider_id} 连接测试失败：{message}", "error")
         return JSONResponse({"ok": False, "ms": elapsed, "error": message})
     finally:
-        # 失败路径也要关会话。以前只在成功分支 close：
-        # connect() 里 _send(session_event) 抛 ConnectionClosed 时，底层 ws 会漏。
+        # 失败路径也要关会话：connect() 里发 session_event 抛错时，
+        # 只在成功分支 close 会把底层 ws 漏掉。
         if session is not None:
             with contextlib.suppress(Exception):
                 await session.close()
@@ -4705,7 +4251,7 @@ async def api_greeting_synth(request: Request) -> JSONResponse:
     """用当前模型与音色重新合成欢迎语（约 10~20 秒），缓存后每次唤醒即刻播放。"""
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001
+    except (ValueError, UnicodeError):
         body = {}
     text = str(body.get("text") or "").strip() or str(
         cfg.get("session", "greeting_text", default="") or ""
@@ -4716,16 +4262,12 @@ async def api_greeting_synth(request: Request) -> JSONResponse:
     provider_id = cfg.get("models", "active", default="doubao")
     model_cfg = dict(cfg.get("models", provider_id, default={}) or {})
 
-    # 文本先落盘（即使合成失败，配置也不丢）。
-    # 同一个按钮叫「保存并生成」，那张卡片上的开关也一起存 ——
-    # 界面上「保存设置」已经只留在语音模型页，这里不能留下存不了的设置。
+    # 先保存设置，合成失败时仍能保留现场输入。
     session_patch: dict[str, Any] = {"greeting_text": text}
     if isinstance(body.get("enabled"), bool):
         session_patch["greeting_enabled"] = body["enabled"]
     cfg.update({"session": session_patch})
 
-    # Key 缺失只挡"生成"，不挡"保存"——文本和开关跟语音模型页的 Key
-    # 是两件事，不能因为 Key 没填就把这一页的改动整个退回去。
     if not model_cfg.get("api_key"):
         return JSONResponse(
             {"ok": False, "saved": True,
@@ -4774,8 +4316,8 @@ async def api_tunnel_start() -> JSONResponse:
 
 @app.post("/api/tunnel/stop")
 async def api_tunnel_stop() -> JSONResponse:
-    """收掉跨网隧道。was_running 告诉调用方刚才是否真的有隧道在跑
-    （启动器「停止并退出」据此决定要不要在退出提示里提隧道）。"""
+    """收掉跨网隧道。was_running 告诉调用方刚才是否真的有隧道在跑，
+    启动器「停止并退出」据此决定退出提示里要不要提隧道。"""
     was_running = bool(hub.tunnel.running or hub.tunnel.public_url)
     await hub.tunnel.stop()
     await hub.push_state()
@@ -4784,10 +4326,7 @@ async def api_tunnel_stop() -> JSONResponse:
 
 @app.get("/api/robot/url")
 async def api_robot_url(request: Request) -> JSONResponse:
-    """三条链路各自的地址 + 当前生效的那一条。
-
-    lan / public 两个字段保持不变（老前端与脚本照旧读），新增 url / mode。
-    """
+    """返回局域网与公网地址、所选连接模式和令牌掩码。"""
     link = link_resolve()
     token = current_token()
     return JSONResponse({
@@ -4798,9 +4337,6 @@ async def api_robot_url(request: Request) -> JSONResponse:
         "configured": link["configured"],
         "auto": link["auto"],
         "error": link["error"],
-        # 令牌不随配置下发 —— public_config() 早就定了"只走登录接口"，
-        # 这里却明文返回长期令牌，任何已登录会话（含 Bearer）都能拿到。
-        # 现在只回"配没配"+掩码；完整值走启动器令牌页 / /api/auth/rotate。
         "token_set": bool(token),
         "token_masked": _mask_token(token),
     })
@@ -4808,12 +4344,7 @@ async def api_robot_url(request: Request) -> JSONResponse:
 
 @app.get("/api/robot/install")
 async def api_robot_install() -> JSONResponse:
-    """生成一段可直接粘到机器人终端的命令（令牌写在 600 权限文件里）。
-
-    界面不再提供「复制接入命令」，这个端点保留给 API 调用方兜底：
-    一键接入的前提是机器人上已有 ~/voice_link/install.sh，第一次部署
-    用 robot_push.py / 手动上传 robot_voice 到 ~/voice_link/ 即可。
-    """
+    """供已上传机器人程序的现场终端生成安装命令。"""
     link = link_resolve()
     server = link["url"]
     if not server:
@@ -4821,273 +4352,132 @@ async def api_robot_install() -> JSONResponse:
             {"ok": False, "error": link["error"] or "没有可用的连接地址"},
             status_code=400,
         )
-    token = current_token()
-    command = (
-        "mkdir -p ~/voice_link && "
-        f"printf '%s' '{token}' > ~/voice_link/token && chmod 600 ~/voice_link/token && "
-        f"~/voice_link/install.sh {server}"
-    )
+    hosts_ip = link_sync_lan_ip(link)
+    install = f"bash ~/voice_link/install.sh {shlex.quote(server)}"
+    if link["mode"] == "public" and server.startswith("wss://"):
+        install = "ELF3_PUBLIC_WSS=1 " + install
+    if hosts_ip:
+        try:
+            ca = robotpair.local_ca_pem()
+        except robotpair.RobotError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+        # 与 SFTP 接入使用相同的待验证证书，脚本校验成功后再替换旧根证书。
+        token = shlex.quote(current_token())
+        command = (
+            'mkdir -p ~/voice_link && (umask 077 && ca=$(mktemp ~/voice_link/.root.XXXXXX) && '
+            """trap 'rm -f -- "$ca" "${token_file:-}"' EXIT && """
+            'token_file=$(mktemp ~/voice_link/.token.XXXXXX) && '
+            f"""printf '%s' {token} > "$token_file" && printf '%s' {shlex.quote(ca)} > "$ca" && """
+            f'ELF3_LAN_CA="$ca" ELF3_LAN_TOKEN="$token_file" {install} --ip {shlex.quote(hosts_ip)})'
+        )
+    else:
+        command = (
+            "mkdir -p ~/voice_link && "
+            f"printf '%s' {shlex.quote(current_token())} > ~/voice_link/token && chmod 600 ~/voice_link/token && "
+            + install
+        )
     return JSONResponse({"ok": True, "command": command, "server": server, "mode": link["mode"]})
 
 
-_pair_lock = asyncio.Lock()
+_link_lock = asyncio.Lock()
 
 
 @app.post("/api/robot/pair")
 async def api_robot_pair(request: Request) -> JSONResponse:
-    """一键接入：SSH 到机器人写令牌并重装语音服务。
-
-    原「同步地址到机器人」并入这里 —— install.sh 本来就带着当前连接
-    地址重装服务，一次把地址、访问令牌、SSH 信息全部落定，不再分两步点。
-
-    安全边界：目标主机取自登录名（user@host），必须过 robotpair.validate_host
-    体检；只执行 robotpair 里的固定命令，前端传什么都不会被拼进 shell；
-    SSH 密码只存本机 config.json，永不回显。
-    """
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
-        body = {}
-    if not isinstance(body, dict):
-        body = {}
-
-    # 只填登录名（user@host）。主机解析出来后立刻写回 robot.host，
-    # 这样 lan_ip() 选网卡、局域网地址判断都跟着新机器人走，不再需要
-    # 单独的「修改机器人地址」入口。
-    user, host, problem = robotpair.parse_login(
-        str(body.get("login") or ""),
-        default_user=str(cfg.get("robot", "ssh_user", default="bxi") or "bxi"),
-    )
-    if problem:
-        return JSONResponse({"ok": False, "error": problem}, status_code=400)
-    port = body.get("port", cfg.get("robot", "ssh_port", default=22))
-    remember = bool(body.get("remember", True))
-
-    # 前端已按顶部 SSH 配置传密码；留空时沿用已存 / 本次暂存的
-    password = str(body.get("password") or "") or _ssh_password()
-
-    problem = robotpair.validate(host, port, user)
-    if problem:
-        return JSONResponse({"ok": False, "error": problem}, status_code=400)
-    if not password:
-        return JSONResponse({
-            "ok": False,
-            "error": "还没填 SSH 密码",
-            "hint": "填一次就行，勾选「记住」下次不用再输。",
-        }, status_code=400)
-    if _pair_lock.locked():
-        return JSONResponse({"ok": False, "error": "上一次接入尚未结束，请稍后再试"}, status_code=429)
-
-    old_host = str(cfg.get("robot", "host", default="") or "").strip()
-    if host != old_host:
-        cfg.update({"robot": {"host": host}})
-        hub.push_log(f"机器人地址已改为 {host}（来自登录名，局域网地址与接入目标已同步）")
-    # 换网后地址缓存最多会旧 30 秒，直接写进机器人等于写一个连不上的地址。
-    # 每次接入都强制重探一次（旧「同步地址」也是这么做的）。
-    lan_ip(force=True)
-
-    # 原「同步地址到机器人」并入本接口 —— 那个按钮每次保存都把电脑端地址
-    # 复位成自动探测（pc_ip="")、端口跟随主服务（port=0）。这里保持同一语义：
-    # 接入前先复位，免得配置里残留的手工地址被写进机器人，出现"接入成功、机器人离线"。
-    was_manual = link_lan_manual()
-    cfg.update({"link": {"lan": {"pc_ip": "", "port": 0}}})
-    if was_manual:
-        hub.push_log("连接地址已复位为自动探测（原手工地址不再生效）")
-
-    # 接入时写进机器人的地址跟着"当前连接方式"走 —— 自动模式仍是
-    # "有公网用公网、否则局域网"，与既有判断一致。
-    link = link_resolve()
-    ws = link["url"]
-    if not ws:
-        return JSONResponse({
-            "ok": False,
-            "error": link["error"] or "还没有可用的连接地址",
-            "hint": "先在「接入方式与连接地址」里选好接入方式并确认本机地址，再接入。",
-        }, status_code=400)
-
-    async with _pair_lock:
-        res = await asyncio.to_thread(
-            robotpair.pair,
-            host=host,
-            port=int(port),
-            user=user,
-            password=password,
-            ws_url=ws,
-            token=current_token(),
-            expected_fingerprint=str(cfg.get("robot", "ssh_fingerprint", default="") or ""),
-            # 一键接入写的若已是 wss://<主机名>，机器人必须能解析这个名字。
-            # 所以这里和「保存并同步」走同一条规矩：只有开了局域网 TLS 才带 --ip。
-            lan_ip=link_sync_lan_ip(),
-        )
-
-    if res.get("ok"):
-        patch: dict[str, Any] = {"robot": {
-            "ssh_user": user,
-            "ssh_port": int(port),
-            "host": host,
-            "ssh_remember": remember,
-            # 只有成功才记指纹：指纹不匹配那次返回的是「看到的新值」，写回去等于放行中间人
-            "ssh_fingerprint": res.get("fingerprint")
-            or str(cfg.get("robot", "ssh_fingerprint", default="") or ""),
-        }}
-        # 记住才落盘，没勾选只留在进程内存（关掉启动器即失效）
-        if remember:
-            patch["robot"]["ssh_password"] = password
-            _SSH_RUNTIME.update({"login": f"{user}@{host}", "password": ""})
-        else:
-            patch["robot"]["ssh_password"] = ""
-            _SSH_RUNTIME.update({"login": f"{user}@{host}", "password": password})
-        cfg.update(patch)
-        hub.push_log(
-            f"一键接入完成：{user}@{host}，地址与访问令牌已写入"
-            + ("，机器人已连接到控制台" if res.get("connected") else "")
-        )
-    else:
-        hub.push_log(f"一键接入失败：{res.get('error') or '未知原因'}", "warn")
-
-    # 地址 / 令牌 / 主机都可能刚变，推一次状态让所有打开的页面同步
-    await hub.push_state()
-    return JSONResponse(res)
+    return await _connect_robot(request, provision=False)
 
 
 @app.post("/api/robot/provision")
 async def api_robot_provision(request: Request) -> JSONResponse:
-    """一键配置机器人：解析编号 → 补文件 → 写令牌
-    → 装服务 → 体检。
+    return await _connect_robot(request, provision=True)
 
-    与 /api/robot/pair 的分工：pair 只写地址与令牌 + 重装服务，适合"机器人没换、
-    只改了网络或令牌"；provision 面向**一台新机器**，会把 robot_voice 和表情资源补齐、
-    按登录名里的编号写动作话题、顺手开 Linger，最后逐项体检。
 
-    指纹策略在接口层收口：只有登录名里的主机地址与配置里不同（= 换了机器）才
-    接受新指纹；同一个地址指纹变了仍然拒绝 —— 那是中间人信号，不能自动放行。
-    """
+async def _connect_robot(request: Request, *, provision: bool) -> JSONResponse:
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001
+    except (ValueError, UnicodeError):
         body = {}
     if not isinstance(body, dict):
         body = {}
-
-    user, host, problem = robotpair.parse_login(
-        str(body.get("login") or ""),
-        default_user=str(cfg.get("robot", "ssh_user", default="bxi") or "bxi"),
-    )
+    user, host, problem = robotpair.parse_login(str(body.get("login") or ""))
     if problem:
         return JSONResponse({"ok": False, "error": problem}, status_code=400)
-
-    serial = robotpair.serial_from_host(host)
-    if not serial:
+    if provision and not robotpair.serial_from_host(host):
         return JSONResponse({
-            "ok": False,
-            "error": "登录名里没有机器人编号，无法确定动作话题",
-            "hint": "写成 用户名@elf3-<编号>.local（例如 bxi@elf3-82.local），"
-                    "编号就是机器人机身号。",
+            "ok": False, "error": "登录名里没有机器人编号，无法确定动作话题",
+            "hint": "写成 用户名@elf3-<编号>.local，编号就是机器人机身号。",
         }, status_code=400)
-
     port = body.get("port", cfg.get("robot", "ssh_port", default=22))
-    remember = bool(body.get("remember", True))
-    password = str(body.get("password") or "") or _ssh_password()
     problem = robotpair.validate(host, port, user)
     if problem:
         return JSONResponse({"ok": False, "error": problem}, status_code=400)
+    password = str(body.get("password") or "") or _ssh_password()
     if not password:
         return JSONResponse({
-            "ok": False,
-            "error": "还没填 SSH 密码",
+            "ok": False, "error": "还没填 SSH 密码",
             "hint": "填一次就行，勾选「记住」下次不用再输。",
         }, status_code=400)
-    if _pair_lock.locked():
-        return JSONResponse({"ok": False, "error": "上一次配置尚未结束，请稍后再试"},
+    if _link_lock.locked():
+        action = "配置" if provision else "接入"
+        return JSONResponse({"ok": False, "error": f"上一次{action}尚未结束，请稍后再试"},
                             status_code=429)
 
-    # 先落主机再算地址 —— lan_ip() 以 robot.host 为探测目标，换了机器人
-    # 却沿用旧主机的探测结果，会把上一次网络的电脑地址写进新机器。顺序与接入一致。
-    old_host = str(cfg.get("robot", "host", default="") or "").strip()
-    if host != old_host:
-        cfg.update({"robot": {"host": host}})
-        hub.push_log(f"机器人地址已改为 {host}（来自登录名，局域网地址与配置目标已同步）")
-    # 换网后缓存可能是上一个网络的地址，配置同样强制重探（与接入一致）
-    lan_ip(force=True)
+    async with _link_lock:
+        # 换机器人时先按新目标选网卡，成功后才一起保存主机名和 SSH 指纹。
+        pc_ip = lan_ip(force=True, robot_host=host)
+        was_manual = link_lan_manual()
+        cfg.update({"link": {"lan": {"pc_ip": "", "port": 0}}})
+        if was_manual:
+            hub.push_log("连接地址已复位为自动探测（原手工地址不再生效）")
+        link = link_resolve(pc_ip=pc_ip)
+        if not link["url"]:
+            return JSONResponse({
+                "ok": False, "error": link["error"] or "还没有可用的连接地址",
+                "hint": "先在「接入方式与连接地址」里选好接入方式并确认本机地址。",
+            }, status_code=400)
+        hosts_ip = link_sync_lan_ip(link)
+        tls_error = await _robot_tls_error(link["url"], hosts_ip)
+        if tls_error:
+            return JSONResponse({"ok": False, "error": tls_error}, status_code=409)
 
-    was_manual = link_lan_manual()
-    cfg.update({"link": {"lan": {"pc_ip": "", "port": 0}}})
-    if was_manual:
-        hub.push_log("连接地址已复位为自动探测（原手工地址不再生效）")
-
-    link = link_resolve()
-    ws = link["url"]
-    if not ws:
-        return JSONResponse({
-            "ok": False,
-            "error": link["error"] or "还没有可用的连接地址",
-            "hint": "先在「接入方式与连接地址」里选好接入方式并确认本机地址。",
-        }, status_code=400)
-
-    same_machine = host.strip().lower() == old_host.lower()
-    expected = (str(cfg.get("robot", "ssh_fingerprint", default="") or "")
-                if same_machine else "")
-
-    async with _pair_lock:
+        old_host = str(cfg.get("robot", "host", default="") or "").strip()
+        expected = str(cfg.get("robot", "ssh_fingerprint", default="") or "")
+        if provision and host.lower() != old_host.lower():
+            expected = ""
         res = await asyncio.to_thread(
-            robotpair.provision,
-            host=host,
-            port=int(port),
-            user=user,
-            password=password,
-            ws_url=ws,
-            token=current_token(),
-            expected_fingerprint=expected,
-            lan_ip=link_sync_lan_ip(),
+            robotpair.provision if provision else robotpair.pair,
+            host=host, port=int(port), user=user, password=password,
+            ws_url=link["url"], token=current_token(),
+            expected_fingerprint=expected, lan_ip=hosts_ip,
         )
-
-    if res.get("ok"):
-        patch: dict[str, Any] = {"robot": {
-            "host": host,
-            "ssh_user": user,
-            "ssh_port": int(port),
-            "ssh_remember": remember,
-            # 只有成功才记指纹：失败那次返回的是"看到的新值"，写回去等于放行中间人
-            "ssh_fingerprint": res.get("fingerprint") or expected,
-        }}
-        # 记住才落盘，没勾选只留在进程内存（关掉启动器即失效）
-        if remember:
-            patch["robot"]["ssh_password"] = password
-            _SSH_RUNTIME.update({"login": f"{user}@{host}", "password": ""})
+        if res.get("ok"):
+            remember = body.get("remember") is True
+            cfg.update({"robot": {
+                "host": host, "ssh_user": user, "ssh_port": int(port),
+                "ssh_fingerprint": res.get("fingerprint") or expected,
+                "ssh_remember": remember, "ssh_password": password if remember else "",
+            }})
+            _SSH_RUNTIME.update(login=f"{user}@{host}", password="" if remember else password)
+            if provision:
+                hub.push_log(f"新机器人配置完成：{user}@{host}（编号 {res.get('serial')}，"
+                             f"动作话题 {res.get('gateway')}，地址与访问令牌已写入）")
+            else:
+                hub.push_log(f"一键接入完成：{user}@{host}，地址与访问令牌已写入"
+                             + ("，机器人已连接到控制台" if res.get("connected") else ""))
         else:
-            patch["robot"]["ssh_password"] = ""
-            _SSH_RUNTIME.update({"login": f"{user}@{host}", "password": password})
-        cfg.update(patch)
-        hub.push_log(
-            f"新机器人配置完成：{user}@{host}（编号 {res.get('serial')}，"
-            f"动作话题 {res.get('gateway')}，地址与访问令牌已写入）"
-        )
-    else:
-        hub.push_log(f"新机器人配置失败：{res.get('error') or '未知原因'}", "warn")
+            action = "新机器人配置" if provision else "一键接入"
+            hub.push_log(f"{action}失败：{res.get('error') or '未知原因'}", "warn")
 
     await hub.push_state()
     return JSONResponse(res)
 
 
-# ---------------- 连接方式 ----------------
-_link_lock = asyncio.Lock()
-
-# SSH 信息在进程内的暂存。
-#   未勾选「记住登录名和密码」时，登录名和密码只放这里、不落 config.json ——
-#   控制台进程结束（启动器手动关闭）就随内存一起消失，符合"只在关闭前有效"。
-#   login 为 None 表示本次启动还没有人填过；为 "" 表示刚点过「清空」。
+# 未勾选记住时只在进程内保存。login 为 None 表示尚未输入，空串表示已清空。
 _SSH_RUNTIME: dict[str, Any] = {"login": None, "password": ""}
 
 
 def _ssh_login() -> str:
-    """界面上回填用的登录名。
-
-    只有两种情况才给出内容：
-    * 本次运行里填过（保存 / 同步地址都会记下）—— 关掉启动器就随内存消失；
-    * 勾选了「记住登录名和密码」（配置里 ssh_remember=True）—— 用用户名 + 机器人地址拼。
-    都没满足就留空。以前这里无条件按地址拼，结果没勾选记住时重开启动器只有
-    登录名还在、密码是空的，看着像"只记住了一半"。
-    """
+    """登录名优先取本次输入，仅在勾选记住时回填磁盘值。"""
     value = _SSH_RUNTIME.get("login")
     if value is not None:
         return str(value)
@@ -5103,19 +4493,17 @@ def _ssh_login() -> str:
 def _ssh_password() -> str:
     """真正去连机器人时用的密码：先看本进程暂存，再看本机配置。"""
     runtime = str(_SSH_RUNTIME.get("password") or "")
-    return runtime or str(cfg.get("robot", "ssh_password", default="") or "")
+    if runtime:
+        return runtime
+    return str(cfg.get("robot", "ssh_password", default="") or "") if _ssh_remember() else ""
 
 
 def _ssh_remember() -> bool:
-    return bool(cfg.get("robot", "ssh_remember", default=False))
+    return cfg.get("robot", "ssh_remember", default=False) is True
 
 
 def _robot_ssh() -> dict[str, Any]:
-    """机器人 SSH 连接参数（只在本进程内用，接口不主动打印密码）。
-
-    password 取"暂存 → 本机配置"里第一个有值的，未勾选记住时
-    也能正常同步地址 / 切换接入方式；用完即走，不保留长连接。
-    """
+    """密码优先取本次输入，供本进程下次同步复用。"""
     return {
         "host": str(cfg.get("robot", "host", default="") or "").strip(),
         "port": int(cfg.get("robot", "ssh_port", default=22) or 22),
@@ -5147,14 +4535,11 @@ async def api_link() -> JSONResponse:
             "pc_ip": str(lan_conf.get("pc_ip") or ""),
             "port": int(lan_conf.get("port") or 0),
             "robot_ip": ssh["host"],
-            # 界面只认登录名，user@host 一起给回去，省得前端自己拼
             "login": _ssh_login(),
             "ssh_user": ssh["user"],
             "ssh_port": ssh["port"],
             "ssh_password_set": bool(ssh["password"]),
-            # 勾选「记住登录名和密码」后，打开控制台要把两框回填成
-            # 已保存的样子（密码默认圆点）。接口本身在登录态后面，只有本机
-            # 已登录的浏览器能拿到；不写日志、不进状态推送。
+            # 登录后的 SSH 设置页回填密码，广播快照不包含此字段。
             "ssh_password": ssh["password"],
             "ssh_remember": _ssh_remember(),
         },
@@ -5166,7 +4551,7 @@ async def api_link() -> JSONResponse:
 async def api_link_mode(request: Request) -> JSONResponse:
     """切换连接方式（局域网 / 公网）。
 
-    跨网隧道跟着模式走，界面上不再有独立的隧道开关：
+    跨网隧道跟着模式走，界面上没有独立的隧道开关：
     * 切公网且当前没有公网地址时，自动启动隧道；起不来就拒绝切换，
       免得把一条正在工作的链路切成一条通不了的链路；
     * 切局域网时自动收掉隧道（只有公网模式下才可能有隧道在跑）。
@@ -5205,18 +4590,15 @@ async def api_link_mode(request: Request) -> JSONResponse:
     label = netlink.MODE_LABELS.get(mode, mode)
     hub.push_log(f"接入方式已切换：{label}（机器人连接 {link['url'] or '—'}）")
 
-    # 切换必须落到机器人身上才有意义：默认顺手同步一次（改 VOICE_SERVER + 重启）。
-    # 明确传 sync=false 时只改本机配置，适合"先改配置、稍后统一同步"的场合。
+    # sync=false 允许现场先保存连接方式，稍后再重启机器人服务。
     result: dict[str, Any] = {"ok": True, "mode": mode, "link": link, "tunnel": tunnel_info}
     if body.get("sync", True) and link["url"]:
-        result |= await _sync_robot_server(link["url"], lan_ip=link_sync_lan_ip())
+        result |= await _sync_robot_server(link["url"], lan_ip=link_sync_lan_ip(link))
         sync = result.get("sync") or {}
         if not sync.get("ok"):
             result["warning"] = f"配置已切换，但同步到机器人失败：{sync.get('error') or '未知原因'}"
             if mode == "public":
-                # 切公网那一刻机器人可能不在局域网（SSH 连不上）。挂起补同步，
-                # 看门狗每 60 秒重试 —— 机器人一回到可连的状态就自动拿到新地址，
-                # 不用再人肉重新切一次模式。
+                # 跨网时 SSH 可能暂时不可达，等机器人回到局域网再补同步。
                 hub._tunnel_pending_sync = True
         else:
             hub._tunnel_pending_sync = False
@@ -5228,13 +4610,9 @@ async def api_link_mode(request: Request) -> JSONResponse:
 async def api_link_lan(request: Request) -> JSONResponse:
     """保存局域网地址，可选顺手同步到机器人。
 
-    * login = SSH 登录名（user@host），主机写回 robot.host、用户写回
-      robot.ssh_user —— 和「一键接入机器人」同一套解析，界面不用再去那边改；
-    * password 留空 = 沿用已存密码，填了就更新（只落本机 config.json，永不回显）；
-    * 电脑端 IP 恒为自动探测、端口恒跟随主服务，界面不再提供这两个输入框；
-    * sync=true 时复用 SSH 通道改机器人端 VOICE_SERVER 并重启服务。
-
-    pc_ip / port / robot_ip 三个字段保留给 API 调用方（探针）兜底，界面不传。
+        登录名写回 robot.host / robot.ssh_user；密码留空表示沿用已存的；
+        电脑端 IP 恒为自动探测，端口跟随主服务。sync=true 时复用 SSH 改
+        机器人端 VOICE_SERVER 并重启服务。
     """
     body = await _json_body(request)
     pc_ip, problem = netlink.clean_ip(body.get("pc_ip"), allow_empty=True)
@@ -5255,11 +4633,11 @@ async def api_link_lan(request: Request) -> JSONResponse:
     robot_ip = str(body.get("robot_ip") or "").strip()
     user, host = "", ""
     if login:
-        user, host, problem = robotpair.parse_login(login, default_user=old_user)
+        user, host, problem = robotpair.parse_login(login)
         if problem:
             return JSONResponse({
                 "ok": False, "saved": False, "error": f"登录名：{problem}",
-                "hint": "格式是「用户名@机器人地址」，例如 bxi@elf3-119.local；只填主机名也行，用户名沿用上次的。",
+                "hint": "格式是「用户名@机器人地址」，主机名可填写 elf3-<机身编号>.local。",
             }, status_code=400)
     elif robot_ip:
         problem = robotpair.validate_host(robot_ip)
@@ -5273,15 +4651,12 @@ async def api_link_lan(request: Request) -> JSONResponse:
     if host:
         if host != old_host:
             robot_patch["host"] = host
-            # 换了机器人就是换了台机器，旧指纹不能拿来比，重新走一次信任
+            # 指纹对应 SSH 主机，换设备时重新配对。
             robot_patch["ssh_fingerprint"] = ""
         if user:
             robot_patch["ssh_user"] = user
     password = str(body.get("password") or "")
-    # 勾选「记住登录名和密码」才落本机配置；没勾只留在进程内存，
-    # 控制台进程结束（启动器手动关闭）即失效。不传该字段的老调用方按记住处理。
-    remember = body.get("remember")
-    remember = True if remember is None else bool(remember)
+    remember = body.get("remember") is True
     robot_patch["ssh_remember"] = remember
     if password:
         if remember:
@@ -5313,15 +4688,14 @@ async def api_link_lan(request: Request) -> JSONResponse:
             "ssh_password_set": bool(ssh["password"]),
         },
     }
-    # 只有在真的做了端口转发时，link.port 才该和 server.port 不一样；
-    # 填错的表现是"地址看着对、机器人连不上"，所以这里主动提示一句。
+    # 保留现场端口转发配置，提醒确认映射关系。
     if port and port != int(cfg.get("server", "port", default=8770)):
         result["warning"] = (
             f"控制台实际监听 {cfg.get('server', 'port', default=8770)}，"
             f"你填的 {port} 只有在做了端口转发时才对"
         )
     if body.get("sync"):
-        result |= await _sync_robot_server(link["url"], lan_ip=link_sync_lan_ip())
+        result |= await _sync_robot_server(link["url"], lan_ip=link_sync_lan_ip(link))
         result["ok"] = bool(result.get("sync", {}).get("ok"))
     await hub.push_state()
     return JSONResponse(result)
@@ -5329,11 +4703,7 @@ async def api_link_lan(request: Request) -> JSONResponse:
 
 def _ssh_check_once(*, host: str, port: int, user: str, password: str,
                     expected_fingerprint: str) -> dict[str, Any]:
-    """真实登录一次机器人并跑一条最小命令（线程池里跑，别堵事件循环）。
-
-    只验「这条 SSH 信息能不能用」，不做任何改动；指纹沿用 robotpair.session
-    的语义：配置里有指纹必须一致，没有就接受并记下来（成功后由调用方落配置）。
-    """
+    """在线程池内验证 SSH 凭据并返回本次握手指纹。"""
     with robotpair.session(
         host, port=port, user=user, password=password,
         expected_fingerprint=expected_fingerprint, timeout=8.0,
@@ -5349,30 +4719,25 @@ def _ssh_check_once(*, host: str, port: int, user: str, password: str,
 
 
 async def _ssh_verify(body: dict[str, Any]) -> tuple[dict[str, Any] | None, JSONResponse | None]:
-    """按 body 里的登录名/密码真实登录一次机器人，只验证，不改任何配置。
-
-    返回 (上下文, 错误响应)：错误响应非空时调用方直接把它返回给前端。
-    指纹沿用 robotpair.session 的语义：同主机必须与已记录的一致，换主机时
-    旧指纹不作数（新机器第一次见到的指纹由保存流程写入配置）。
-    """
+    """同一主机沿用已保存指纹，切换主机时重新核对。"""
     login = str(body.get("login") or "").strip()
     password = str(body.get("password") or "")
     ssh = _robot_ssh()
     old_host, old_user, old_fp = ssh["host"], ssh["user"], ssh["fingerprint"]
 
     if login:
-        user, host, problem = robotpair.parse_login(login, default_user=old_user or "bxi")
+        user, host, problem = robotpair.parse_login(login)
         if problem:
             return None, JSONResponse({
                 "ok": False, "error": f"登录名：{problem}",
-                "hint": "格式是「用户名@机器人地址」，例如 bxi@elf3-119.local；只填主机名也行，用户名沿用上次的。",
+                "hint": "格式是「用户名@机器人地址」，主机名可填写 elf3-<机身编号>.local。",
             }, status_code=400)
     else:
         user, host = old_user, old_host
     if not host:
         return None, JSONResponse({
             "ok": False, "error": "请先填写 SSH 登录名",
-            "hint": "格式是「用户名@机器人地址」，例如 bxi@elf3-119.local。",
+            "hint": "格式是「用户名@机器人地址」，主机名可填写 elf3-<机身编号>.local。",
         }, status_code=400)
 
     pwd = password or ssh["password"]
@@ -5414,17 +4779,12 @@ async def _ssh_verify(body: dict[str, Any]) -> tuple[dict[str, Any] | None, JSON
 
 
 async def _ssh_save_impl(body: dict[str, Any], *, remember: bool | None = None) -> JSONResponse:
-    """验证通过后保存 SSH 信息。
-
-    * 记住 = 写本机 config.json，下次打开控制台回填；
-    * 不记住 = 只放进程内存，控制台进程结束即失效；
-    * 失败一律不动配置 —— 错密码不能把能用的旧配置顶掉。
-    """
+    """验证成功才替换原凭据，未勾选记住时仅在进程内保留。"""
     ctx, err = await _ssh_verify(body)
     if err is not None:
         return err
     if remember is None:
-        remember = bool(body.get("remember", False))
+        remember = body.get("remember") is True
 
     login = f"{ctx['user']}@{ctx['host']}"
     patch: dict[str, Any] = {
@@ -5497,18 +4857,13 @@ async def api_link_ssh_clear() -> JSONResponse:
 
 @app.post("/api/link/ssh/check")
 async def api_link_ssh_check(request: Request) -> JSONResponse:
-    """「确认连接」接口，保留给脚本调用；等价于保存并记住。"""
+    """「确认连接」接口，留给脚本调用；等价于保存并记住。"""
     body = await _json_body(request)
     return await _ssh_save_impl(body, remember=True)
 
 
 async def _sync_robot_server(url: str, lan_ip: str = "") -> dict[str, Any]:
-    """把目标地址写进机器人并重启服务（复用 SSH，不新增远端逻辑）。
-
-    lan_ip：电脑的局域网地址，只在一个场合传 —— 局域网 TLS 开着、
-    机器人要靠 /etc/hosts 把 elf3-console.local 指过来。install.sh 收到 --ip
-    才会动 hosts；空串时远端行为与默认行为完全一致。
-    """
+    """局域网 TLS 下需要同步电脑 IP，以便机器人解析证书中的主机名。"""
     ssh = _robot_ssh()
     if not url:
         return {"sync": {"ok": False, "error": "当前链路没有可用地址，请先修复地址再同步"}}
@@ -5518,6 +4873,9 @@ async def _sync_robot_server(url: str, lan_ip: str = "") -> dict[str, Any]:
     if _link_lock.locked():
         return {"sync": {"ok": False, "error": "上一次同步尚未结束，请稍后再试"}}
     async with _link_lock:
+        tls_error = await _robot_tls_error(url, lan_ip)
+        if tls_error:
+            return {"sync": {"ok": False, "error": tls_error}}
         res = await asyncio.to_thread(
             robotpair.set_server,
             host=ssh["host"], port=ssh["port"], user=ssh["user"],
@@ -5536,72 +4894,30 @@ async def _sync_robot_server(url: str, lan_ip: str = "") -> dict[str, Any]:
 async def api_link_sync() -> JSONResponse:
     """把当前生效的连接地址同步到机器人端。"""
     link = link_resolve()
-    result = await _sync_robot_server(link["url"], lan_ip=link_sync_lan_ip())
+    result = await _sync_robot_server(link["url"], lan_ip=link_sync_lan_ip(link))
     await hub.push_state()
     sync = result.get("sync") or {}
     return JSONResponse({"ok": bool(sync.get("ok")), **result})
 
 
-_LAN_CACHE: dict[str, Any] = {"ip": "", "ts": 0.0}
+LAN_IP_CACHE_SECONDS = 30
+_LAN_CACHE: dict[str, Any] = {"host": "", "ip": "", "ts": 0.0}
 
 
-def _usable_lan_ip(ip: str) -> bool:
-    """这个地址能不能当作"局域网里机器人连得到"的本机地址。
-
-    要排掉的：
-      * 127.0.0.0/8、链路本地、0.0.0.0    —— 本机/无效
-      * 198.18.0.0/15                     —— 本机代理（Clash 等）虚拟网段
-      * 100.64.0.0/10                     —— Tailscale / CGNAT：机器人连不到
-    最后一条是现场事故的来源：本机装 Tailscale 并接管默认路由后，
-    8.8.8.8 那条兜底会返回 100.x，一键接入写进机器人的地址在局域网里不通，
-    表现是"接入成功、机器人一直离线"。
-    """
-    try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:
-        return False
-    if addr.is_loopback or addr.is_link_local or addr.is_unspecified:
-        return False
-    for blocked in ("198.18.0.0/15", "100.64.0.0/10"):
-        if addr in ipaddress.ip_network(blocked):
-            return False
-    return True
-
-
-def lan_ip(force: bool = False) -> str:
-    """取"通往机器人那块网卡"的本机地址，避免被 VPN/代理虚拟网卡带偏。
-
-    结果缓存 30 秒：这个函数在每次状态推送里都会调用，不能每次都做名字解析。
-    socket 用 with 管理，`connect` 抛 OSError 时也会关闭 ——
-    以前断网/机器人不在线时每次调用漏一个 fd（snapshot 每次推状态都调它）。
-    """
-    import socket
-
+def lan_ip(force: bool = False, *, robot_host: str | None = None) -> str:
+    """优先探测通往机器人的路由，缓存结果供状态推送复用。"""
     now = time.monotonic()
-    if not force and _LAN_CACHE["ip"] and now - _LAN_CACHE["ts"] < 30:
+    if robot_host is None:
+        robot_host = str(cfg.get("robot", "host", default="") or "").strip()
+    if (not force and _LAN_CACHE["host"] == robot_host and _LAN_CACHE["ip"]
+            and now - _LAN_CACHE["ts"] < LAN_IP_CACHE_SECONDS):
         return str(_LAN_CACHE["ip"])
 
-    targets = [
-        cfg.get("robot", "host", default="10.168.11.11"),
-        "8.8.8.8",
-    ]
-    for target in targets:
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.settimeout(1.0)
-                sock.connect((target, 9))
-                ip = sock.getsockname()[0]
-            if ip and _usable_lan_ip(ip):
-                _LAN_CACHE.update(ip=ip, ts=now)
-                return ip
-        except OSError:
-            continue
-    return _LAN_CACHE["ip"] or "127.0.0.1"
+    ip = netlink.detect_pc_ip(robot_host) or "127.0.0.1"
+    _LAN_CACHE.update(host=robot_host, ip=ip, ts=now)
+    return ip
 
 
-# ---------------- 连接方式 ----------------
-# 机器人 → 本机这条腿走哪种网络，统一由 link.mode 决定。
-# 这一组函数只做"选地址"，不改任何连接实现 —— 两条老链路的代码路径原样保留。
 
 
 def link_conf() -> dict[str, Any]:
@@ -5613,11 +4929,7 @@ def link_lan_conf() -> dict[str, Any]:
 
 
 def link_lan_host() -> str:
-    """局域网模式下机器人该连的本机地址：手填优先，留空才自动探测。
-
-    手动值是这个需求的落点：换网后 DHCP 给的本机地址变了，自动探测会跟着变，
-    但机器人端已经写死的地址不会 —— 那种场合就该手填。
-    """
+    """手填地址优先，避免换网后自动探测结果与机器人配置不符。"""
     manual = str(link_lan_conf().get("pc_ip") or "").strip()
     return manual or lan_ip()
 
@@ -5635,56 +4947,60 @@ def link_port() -> int:
     return port or int(cfg.get("server", "port", default=8770))
 
 
-def link_urls() -> dict[str, str]:
-    """两条链路各自的 ws 地址（公网为空串表示没有公网地址）。
-
-    link.lan.tls 打开后「局域网」给的是 wss://<主机名>:<tls_port>/robot
-    （本机 Caddy 终结 TLS）。地址里用主机名不用 IP —— 证书 SAN 里只有主机名，
-    换 IP 时只改机器人 /etc/hosts 那一行，证书不用重签。
-    判断全在 netlink 里，这里只把 link.lan 整段交过去。
-    """
+def link_urls(pc_ip: str | None = None) -> dict[str, str]:
+    """局域网 TLS 使用证书上的主机名，公网地址来自当前隧道。"""
     port = link_port()
     return {
-        "lan": netlink.lan_url(link_lan_host(), port, link_lan_conf()),
-        # 手动填公网地址的功能已删，公网地址只来自正在运行的自动隧道
+        "lan": netlink.lan_url(pc_ip if pc_ip is not None else link_lan_host(), port, link_lan_conf()),
         "public": ws_url(hub.tunnel.public_url),
     }
 
 
-def link_resolve() -> dict[str, Any]:
+def link_resolve(*, pc_ip: str | None = None) -> dict[str, Any]:
     """按当前 mode 选出机器人要连的地址（含失败原因）。"""
     mode = str(link_conf().get("mode") or "")
-    urls = link_urls()
+    if pc_ip is None:
+        pc_ip = link_lan_host()
+    urls = link_urls(pc_ip)
     result = netlink.resolve(
         mode,
         lan_url=urls["lan"],
         public_url=urls["public"],
     )
     result["urls"] = urls
-    result["configured"] = mode
-    result["pc_lan_ip"] = link_lan_host()
+    result["configured"] = result["mode"]
+    result["pc_lan_ip"] = pc_ip
+    # 手工指定的专网地址仍可用；自动选网卡失败时不能把回环地址写入机器人。
+    if (result["mode"] == "lan" and result["url"].startswith("wss://")
+            and (netlink.valid_ipv4(pc_ip) or ipaddress.IPv4Address(pc_ip).is_loopback)):
+        result["url"] = ""
+        result["error"] = "没有可供机器人回连的局域网 IPv4 地址，请检查电脑与机器人的网络连接。"
     result["lan_manual"] = link_lan_manual()
     result["port"] = link_port()
     return result
 
 
-def link_sync_lan_ip() -> str:
-    """同步地址时要不要顺手在机器人 /etc/hosts 里写一行。
+def link_sync_lan_ip(link: dict[str, Any]) -> str:
+    if link["mode"] == "lan" and link["url"].startswith("wss://"):
+        return link["pc_lan_ip"]
+    return ""
 
-    只有开了局域网 TLS 才需要：证书 SAN 是主机名 elf3-console.local，机器人
-    必须把这个名字解析到电脑的局域网地址。明文链路一律返回空串 —— 没开 TLS
-    还去写 hosts，等于给每次同步平白加一步 sudo，多一个失败点。
-    """
-    enabled, _name, _port = netlink.lan_tls_conf(link_lan_conf())
-    return link_lan_host() if enabled else ""
+
+async def _robot_tls_error(url: str, hosts_ip: str) -> str:
+    if not hosts_ip:
+        return ""
+    try:
+        endpoint = urlsplit(url)
+        if not endpoint.hostname or not endpoint.port:
+            raise ValueError("局域网 WSS 地址缺少主机名或端口")
+        await asyncio.to_thread(tlsinfo.verified_peer, endpoint.hostname, endpoint.port)
+    except (OSError, ValueError) as exc:
+        return f"无法验证控制台的局域网加密连接，请检查启动器里的加密服务：{exc}"
+    return ""
 
 
 def _link_snapshot() -> dict[str, Any]:
-    """状态快照里的轻量链路信息（纯计算，不碰网络 / SSH）。
-
-    多一个 tls 块：界面靠它显示 wss / ws、证书 SAN、剩余天数、指纹。
-    tlsinfo 自己按配置缓存 60 秒，每次推状态都读它也不会一直开文件。
-    """
+    """界面状态推送复用证书摘要缓存。"""
     res = link_resolve()
     tls_on, tls_name, tls_port = netlink.lan_tls_conf(link_lan_conf())
     return {
@@ -5702,13 +5018,12 @@ def _link_snapshot() -> dict[str, Any]:
     }
 
 
-# ---------------- WebSocket ----------------
 def robot_token(ws: WebSocket) -> str:
-    """优先读 Authorization 头（不进日志），兼容旧的 ?token= 写法。"""
+    """机器人使用 Authorization Bearer 认证，令牌不会进入 URL。"""
     header = ws.headers.get("authorization") or ""
     if header.lower().startswith("bearer "):
         return header[7:].strip()
-    return ws.query_params.get("token", "")
+    return ""
 
 
 @app.websocket("/robot")
@@ -5772,14 +5087,7 @@ async def open_launcher(request: Request) -> RedirectResponse:
 
 
 def bind_host() -> str:
-    """控制台实际监听的地址。
-
-    TLS 开着就不许留明文旁路：config 里的 0.0.0.0 是旧配置常见的默认值，
-    照它绑下去局域网照样能直连 8770 —— 机器人或浏览器绕开 Caddy 就还原成明文，
-    「都走 wss」等于白做。这种时候强制只听回环：对外只剩 8443 一个入口，
-    本机调试、以及证书坏了要抢救，还是 http://127.0.0.1:8770 这一条路。
-    手填了具体地址的（不是通配）就按填的来，那是人明确要的。
-    """
+    """启用 TLS 时通配监听地址改为回环，保留显式指定的地址。"""
     host = str(cfg.get("server", "host", default="0.0.0.0") or "")
     if netlink.lan_tls_conf(link_lan_conf())[0] and host in ("", "0.0.0.0", "::", "[::]"):
         return "127.0.0.1"
@@ -5789,6 +5097,25 @@ def bind_host() -> str:
 if __name__ == "__main__":
     host = bind_host()
     port = int(cfg.get("server", "port", default=8770))
-    if host != str(cfg.get("server", "host", default="0.0.0.0") or ""):
-        print(f"TLS 已启用：控制台只监听 {host}:{port}，对外请走 Caddy 8443", flush=True)
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    tls_enabled = netlink.lan_tls_conf(link_lan_conf())[0]
+    manage_caddy = tls_enabled and os.getenv("ELF3_LAUNCHER_CADDY") != "1"
+    if manage_caddy:
+        import launcher
+        status = launcher.start_caddy()
+        if not status.get("ok"):
+            log.error("局域网加密服务启动失败：%s", status.get("error"))
+    try:
+        if tls_enabled and host not in ("127.0.0.1", "localhost"):
+            # 保留旧配置指定的监听地址，同时给 Caddy 和启动器提供 IPv4 回环入口。
+            family = socket.AF_INET6 if ":" in host else socket.AF_INET
+            with contextlib.ExitStack() as sockets:
+                explicit = sockets.enter_context(socket.create_server((host, port), family=family))
+                listeners = [explicit]
+                if explicit.getsockname()[0] != "127.0.0.1":
+                    listeners.append(sockets.enter_context(socket.create_server(("127.0.0.1", port))))
+                uvicorn.Server(uvicorn.Config(app, log_level="info")).run(sockets=listeners)
+        else:
+            uvicorn.run(app, host=host, port=port, log_level="info")
+    finally:
+        if manage_caddy:
+            launcher.stop_caddy()

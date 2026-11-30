@@ -1,10 +1,3 @@
-/* 实时语音控制台 · 启动器
-   组件层参考 shadcn/ui：统一 4px 栅格、发丝描边 + 极小投影、单一焦点环、
-   分级圆角（小控件 10px / 卡片 14px / 弹窗 18px），只有主 CTA 用胶囊。
-   动效参考 Motion：入场用带轻微回弹的 spring 曲线、子元素错峰淡入、
-   按压缩放、hover 位移 1px，弹窗进出都有对称的开合动画。
-   约束：#plate-*、#lamp-*、#steps li.done/.on、#btn-copy.copied 等 launcher.js 依赖的 id/类名不变。 */
-
 :root {
   /* —— 纸面与墨色 —— */
   --paper: #fbfaf7;
@@ -759,9 +752,8 @@ body[data-phase="failed"] .ignite:hover { background: #f8e9d2; border-color: rgb
   transition: transform 0.26s var(--spring);
 }
 .token-actions .btn.open:hover .arrow { transform: translateX(3px); }
-/* 返回启动器：跟控制台登录页那枚返回键同一套 —— 胶囊、白底描边、靠左，
-   不再整行拉满。图标也换成那边的「列表 + 箭头」，两处看着是同一种东西。
-   挪到分隔线下方，占原来那行页脚的位置。 */
+/* 返回启动器：跟控制台登录页那枚返回键同一套，胶囊、白底描边、靠左，
+   放在分隔线下方。 */
 .token-exit {
   display: flex;
   margin-top: 26px;
@@ -945,8 +937,6 @@ body[data-phase="failed"] .ignite:hover { background: #f8e9d2; border-color: rgb
 }
 .quit-list li { display: flex; gap: 8px; }
 .quit-list li::before { content: "—"; flex: none; color: #c9c6bc; }
-/* 确认问句单独一行，和上面的事实陈述分开 —— 弹窗只留「现在是什么情况」
-   和「确认关不关」，不再罗列"页面会断开""下次怎么打开"这类背景说明。 */
 .quit-ask {
   margin: 12px 0 0;
   color: var(--ink-2);

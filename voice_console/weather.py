@@ -1,36 +1,4 @@
-"""天气：地区解析 → 取数 → 一句话念出来。
-
-这一层只做"文本与网络"，不碰 WebSocket、不碰音频，方便直接跑离线自检。
-谁在用：控制台的「地区与天气」栏目，以及语音对话里"今天天气怎么样"这条链路。
-
-────────────────────────────────────────────────────────────────────────
-一、地区从哪来（按优先级）
-    1. data/config.json 的 region 段（控制台里填的省 / 市 / 区）；
-    2. 里面只有城市名、没有坐标时，用 Open-Meteo 地理编码把中文城市名换成
-       经纬度，并把坐标回填进配置——下一次提问就不用再解析；
-    3. 全空时**不猜**：语音里直接说"我还不知道自己在哪个城市"。
-       控制台的「自动识别」是唯一会做 IP 定位的入口，因为公网 IP 走代理时
-       经常指出口位置而不是机器人所在的城市，不适合当默认值。
-
-二、天气数据源
-    主源 Open-Meteo（https://open-meteo.com）：免密钥、支持中文、结构化，
-    current + 未来 3 天 daily 一次拿全。
-    备源 wttr.in：主源超时/失败时兜底，只取当前天气与三天高低温。
-    两条链路都是公开接口、不需要注册，机器人现场断网时只会退回缓存。
-
-三、缓存
-    data/weather_cache.json   最近一次成功结果，默认 10 分钟（可在界面调）。
-        · 缓存新鲜 → 直接用，提问到出声只有几十毫秒；
-        · 缓存过期 + 取数失败 → 仍然用这份旧数据，但文案里带"（数据是几点几分
-          的，刚才没连上天气服务）"，不能因为网络抖一下就答不上来。
-    data/geo_cache.json       城市名 → 坐标，30 天有效。
-
-四、意图与文案
-    detect() 只认"真的在问天气"的句子：要么有强意图词（天气 / 气温 / 下雨 /
-    带伞 / 几度…），要么是"冷吗 / 热吗 / 下雨了吗"这类带疑问特征的短句。
-    "今天天气真好""我喜欢下雨天"这类陈述句不接，交给模型正常聊天。
-    compose() 把结构化数据拼成 60~100 字的口语，不带 Markdown、不带符号。
-"""
+"""为迎宾对话查询地区天气，网络不可用时沿用本机缓存。"""
 
 from __future__ import annotations
 
@@ -55,21 +23,19 @@ DATA_DIR = BASE_DIR / "data"
 CACHE_PATH = DATA_DIR / "weather_cache.json"
 GEO_PATH = DATA_DIR / "geo_cache.json"
 
-USER_AGENT = "elf3-voice-console/4.1 (local robot console)"
+USER_AGENT = "elf3-voice-console/1.0 (local robot console)"
 HTTP_TIMEOUT = 5.0            # 单次请求上限：语音链路最多等这么久
 GEO_TTL = 30 * 24 * 3600      # 城市 → 坐标缓存 30 天
 DEFAULT_TTL_MIN = 10
-# 界面上缓存有效期只有三档；旧配置里的 3~60 任意值读出来时吸附到最近一档
+# 界面上缓存有效期只有三档；配置里的 3~60 任意值读出来时吸附到最近一档
 TTL_CHOICES = (10, 20, 30)
 
 _config: Any = None
 _lock = threading.RLock()
 
-# ---------------------------------------------------------------------------
 # 天气码：WMO（Open-Meteo 用）→ 中文
 #   brief 是"今天小雨"里的说法，verb 是"现在有小雨"里的说法，
 #   kind 用来判断这次到底下不下雨（rain / snow / none）。
-# ---------------------------------------------------------------------------
 WMO_CODES: dict[int, dict[str, str]] = {
     0: {"brief": "晴", "verb": "晴", "kind": "none"},
     1: {"brief": "晴间少云", "verb": "晴间少云", "kind": "none"},
@@ -123,9 +89,7 @@ WIND_LEVELS = (
 )
 
 
-# ---------------------------------------------------------------------------
 # 配置绑定
-# ---------------------------------------------------------------------------
 def init(config: Any) -> None:
     """绑定 Config 实例。必须在读取任何配置之前调用一次。"""
     global _config
@@ -153,7 +117,7 @@ def ttl_minutes() -> int:
 
 
 def ttl_seconds() -> float:
-    return max(1, ttl_minutes()) * 60.0
+    return ttl_minutes() * 60.0
 
 
 def norm_source(value: Any) -> str:
@@ -166,13 +130,6 @@ def source_pref() -> str:
     return norm_source(_conf("source", "open-meteo"))
 
 
-def _now_text(ts: float | None = None) -> str:
-    return time.strftime("%H:%M", time.localtime(ts or time.time()))
-
-
-# ---------------------------------------------------------------------------
-# 地区
-# ---------------------------------------------------------------------------
 def region() -> dict[str, Any]:
     """当前配置里的地区（永远返回一个结构完整的字典，不返回 None）。"""
     raw = {}
@@ -203,11 +160,7 @@ def region() -> dict[str, Any]:
 
 
 def set_region(patch: dict[str, Any]) -> dict[str, Any]:
-    """保存地区：清掉旧坐标，按新城市重新解析，写回配置。
-
-    返回结构里带 resolved / weather，界面保存后能立刻看到"解析成了哪儿、
-    现在多少度"，不用再点一次刷新。
-    """
+    """换城市时重新解析坐标，并返回刷新后的天气。"""
     city = str((patch or {}).get("city") or "").strip()
     province = str((patch or {}).get("province") or "").strip()
     district = str((patch or {}).get("district") or "").strip()
@@ -239,7 +192,7 @@ def set_region(patch: dict[str, Any]) -> dict[str, Any]:
 
     if _config is not None:
         _config.update({"region": record})
-    _drop_cache()
+    invalidate()
 
     out: dict[str, Any] = {"ok": True, "region": region()}
     if city and not record["lat"]:
@@ -256,34 +209,13 @@ def set_region(patch: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def clear_region() -> dict[str, Any]:
-    if _config is not None:
-        _config.update({"region": {
-            "province": "", "city": "", "district": "",
-            "lat": 0.0, "lon": 0.0, "source": "", "updated": "",
-        }})
-    _drop_cache()
-    return {"ok": True, "region": region()}
-
-
 def _clean_place(text: str) -> str:
-    """城市名清洗：去掉"市/区/县"尾巴之外的多余修饰，保留中文与字母。"""
     value = unicodedata.normalize("NFKC", str(text or "")).strip()
-    for suffix in ("特别行政区",):
-        value = value.replace(suffix, "")
-    return value[:24]
+    return value.replace("特别行政区", "")[:24]
 
 
 def locate_by_ip() -> dict[str, Any]:
-    """按本机公网 IP 粗略定位（只在界面上手动触发）。
-
-    走代理时拿到的是出口位置，可能指向别的城市，所以结果只填到输入框里
-    让人确认，不直接写配置。
-
-    原来只挂 ip.useragentinfo.com 与 ipapi.co 两家，两条链路在多数
-    网络里都连不上，界面上就永远提示"定位服务连不上"。现在换成一组能直连的
-    服务商并发探测，谁先回话用谁（正常一两百毫秒，全挂也有 4 秒上限）。
-    """
+    """代理出口可能偏离真实位置，估计结果由用户确认后保存。"""
     hit = _probe_ip_providers()
     if not hit:
         return {"ok": False, "error": "自动识别暂时不可用，请手动填写城市"}
@@ -306,11 +238,9 @@ def locate_by_ip() -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------------------
 # 公网 IP 定位：多家并发，先回话的赢
 #   每家返回的字段都不一样，各自的解析函数统一成 {city, province, district,
 #   lat, lon}；国家不是中国的直接丢掉。
-# ---------------------------------------------------------------------------
 LOCATE_TIMEOUT = 4.0
 
 LOCATE_PROVIDERS = (
@@ -418,9 +348,6 @@ def _probe_ip_providers() -> dict[str, Any] | None:
     return hit
 
 
-# ---------------------------------------------------------------------------
-# 地理编码
-# ---------------------------------------------------------------------------
 def _load_json(path: Path) -> dict[str, Any]:
     try:
         if path.exists():
@@ -496,18 +423,12 @@ def geocode(name: str, province: str = "") -> dict[str, Any] | None:
     return geo
 
 
-# ---------------------------------------------------------------------------
 # 取数
-# ---------------------------------------------------------------------------
 _openers: dict[bool, Any] = {}
 
 
 def _opener(direct: bool):
-    """代理 / 直连两个 opener 各建一次。
-
-    Windows 上 getproxies() 要读注册表，每请求都取会白等几十毫秒；
-    而"先走系统代理、失败再直连"能同时覆盖家里（代理）和现场（直连）。
-    """
+    """复用直连和系统代理的 opener，避免反复读取 Windows 代理配置。"""
     opener = _openers.get(direct)
     if opener is None:
         handler = urllib.request.ProxyHandler(
@@ -584,12 +505,7 @@ def _fetch_open_meteo(lat: float, lon: float, tz: str) -> dict[str, Any] | None:
 
 
 def _fetch_wttr(city: str, lat: float = 0.0, lon: float = 0.0) -> dict[str, Any] | None:
-    """wttr.in 取数。
-
-    优先用经纬度拼路径，不要拿中文城市名去查——`wttr.in/苏州` 这种
-    非 ASCII 路径在 urllib 里直接编码失败，等于选了 wttr 也用不上，最后又
-    悄悄退回 open-meteo。坐标是地理编码拿到的，直接问更准。
-    """
+    """优先按坐标请求，避免在 URL 路径中直接使用中文城市名。"""
     if lat and lon:
         path = f"{round(float(lat), 4)},{round(float(lon), 4)}"
     else:
@@ -683,26 +599,15 @@ def _read_cache() -> dict[str, Any] | None:
     return data if data.get("key") else None
 
 
-def _drop_cache() -> None:
-    try:
-        if CACHE_PATH.exists():
-            CACHE_PATH.unlink()
-    except OSError:
-        pass
-
-
 def invalidate() -> None:
-    """配置里换了数据源 / 缓存时长：作废上一次结果，下次提问重新取。"""
-    _drop_cache()
+    try:
+        CACHE_PATH.unlink(missing_ok=True)
+    except OSError as exc:
+        log.warning("天气缓存未能清除：%s", exc)
 
 
 def fetch(force: bool = False, source: str | None = None) -> tuple[dict[str, Any] | None, str]:
-    """取当前地区天气。返回 (数据, 错误说明)。
-
-    force=True 忽略缓存新鲜度，但仍然保留"取失败就用旧数据"的兜底。
-    source 传了就用这次指定的数据源（界面上"立即刷新"会把下拉里当前选的
-    那个带过来），不传才读配置。
-    """
+    """强制刷新时也保留网络失败后使用旧缓存的能力。"""
     place = region()
     if not place["city"]:
         return None, "还没设置地区"
@@ -714,7 +619,7 @@ def fetch(force: bool = False, source: str | None = None) -> tuple[dict[str, Any
         cached and cached.get("key") == key
         and time.time() - float(cached.get("at") or 0) < ttl_seconds()
     )
-    if cached and cached.get("key") == key and fresh and not force:
+    if fresh and not force:
         data = dict(cached.get("data") or {})
         data["cached"] = True
         data["age_s"] = int(time.time() - float(cached.get("at") or 0))
@@ -760,9 +665,7 @@ def fetch(force: bool = False, source: str | None = None) -> tuple[dict[str, Any
     return data, ""
 
 
-# ---------------------------------------------------------------------------
 # 意图识别
-# ---------------------------------------------------------------------------
 # 强意图词：出现即可疑，再叠加"疑问特征或短句"才定案
 _STRONG = (
     "天气", "气温", "温度", "几度", "多少度", "下雨", "下雪", "雨伞",
@@ -834,9 +737,7 @@ def detect(text: str) -> dict[str, Any] | None:
     return {"day": day, "focus": focus, "raw": raw, "compact": compact}
 
 
-# ---------------------------------------------------------------------------
 # 文案
-# ---------------------------------------------------------------------------
 def _code_info(code: int | None) -> dict[str, str]:
     return WMO_CODES.get(int(code or 0), WMO_CODES[3])
 

@@ -1,22 +1,12 @@
 #!/usr/bin/env python3
-"""ELF3 机器人端语音代理。
-
-职责边界（刻意做得很窄）：
-  1. 用 arecord 采集麦克风 16 kHz PCM，原样通过 WebSocket 送到本机
-  2. 把本机回传的 24 kHz PCM 交给 aplay 播放
-  3. 可选：把表情名转成 /head_face/set 显示指令（纯屏显，不涉及任何运动）
-  4. 执行本机确认过的**固定动作**（鼓掌 / 挥手 / 握手 / 敬礼 / 跳舞），
-     通过网关的 /control/intent 下发，走 control_safety_node 的安全链路
-
-本程序不做语音识别、不做唤醒判断、不解析语义。动作意图与二次确认全部在电脑上完成，
-机器人这边只认这些动作名 + 固定按键值，其余一律拒绝——即使电脑端被误用也动不了。
-"""
+"""ELF3 机器人端语音代理。"""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -34,26 +24,20 @@ from typing import Any
 
 import websockets
 
-# VERSION 与控制台保持一致，现场用它核对两端是不是同一版。
-# 动作话题不写死编号：环境变量 → ros2 topic list 自动探测 → 默认值，三级回落。
-VERSION = "8.3"
+VERSION = "1.0"
 MIC_RATE = 16000
 MIC_FRAME_BYTES = 640          # 20 ms @ 16 kHz mono s16le
 SPK_RATE = 24000
+MIC_QUEUE_FRAMES = 40
+PLAYBACK_QUEUE_BLOCKS = 400
+ALSA_BUFFER_US = 200_000
+ALSA_PERIOD_US = 40_000
+LOCAL_TTS_MAX_CHARS = 140
+AUTH_RETRY_SEC = 20.0
 
-# 三表情规则（用户指定）：全程只用 awkward / think / dance，
-# 其余表情一律停用——白名单是最后一道闸，电脑端发别的名字会被直接拒绝。
-#   awkward = 待机/默认   think = 倾听（回答前后）   dance = 回答/动作/唱歌
 FACE_WHITELIST = {"awkward", "think", "dance"}
 
-# 只开放这几个动作，字段与取值来自机器人上的 mod 定义：
-#   com.bxi.basic_actions/mod.yaml
-#     applause -> btn_10 = 5
-#     hello    -> btn_10 = 6
-#     dance    -> btn_5  = 1   （normal → dance，持续状态）
-#     normal   -> btn_1  = 1   （dance → normal，用来停止跳舞）
-#   com.local.actions/mod.yaml      salute    -> btn_10 = 33
-#   com.local.handshake/mod.yaml    handshake -> btn_10 = 30
+# 按键值来自机器人已部署的 basic_actions、actions 和 handshake 模组。
 ACTION_FIELDS: dict[str, tuple[str, int]] = {
     "applause": ("btn_10", 5),
     "hello": ("btn_10", 6),
@@ -62,7 +46,6 @@ ACTION_FIELDS: dict[str, tuple[str, int]] = {
     "dance": ("btn_5", 1),
     "stop": ("btn_1", 1),
 }
-# 动作时长（秒）：执行期间拒绝新指令，避免连续触发把机器人叠在半空中
 ACTION_COOLDOWN = {
     "applause": 5.0,
     "hello": 5.0,
@@ -71,8 +54,11 @@ ACTION_COOLDOWN = {
     "dance": 14.0,
     "stop": 0.0,
 }
-# 持续动作的安全上限：万一电脑端没发停止指令，到点自己回 normal
+# 电脑端断线后，持续动作仍须限时退出。
 ACTION_HOLD_LIMIT = 30.0
+ACTION_COOLDOWN_DEFAULT = 8.0
+ACTION_COOLDOWN_MARGIN = 1.0
+AUTO_STOP_MARGIN = 4.0
 
 logging.basicConfig(
     level=logging.INFO,
@@ -83,17 +69,7 @@ log = logging.getLogger("voice-agent")
 
 
 class _StderrDrain:
-    """持续排空子进程的 stderr。
-
-    为什么必须有它：`arecord` / `aplay` 的 stderr 是**管道**，Linux 管道缓冲
-    默认 64 KB。以前只在进程退出后 `proc.stderr.read()` 读一次，运行期从不读，
-    于是设备不稳时（ALSA overrun、USB 重连、采样率不匹配）子进程会写满管道、
-    阻塞在 write 上，接着 `arecord` 不再产帧 —— 现场表现就是"机器人进程还在、
-    但没有声音"，而且 `self.ok` 仍是 True，控制台完全看不出异常。
-
-    这里起一条常驻线程逐行读走（丢弃内容、只留最后一行做诊断），
-    日志按 LOG_EVERY 秒限流，避免刷屏。
-    """
+    """持续读取 ALSA 的 stderr，防止设备反复告警写满管道后阻塞音频。"""
 
     LOG_EVERY = 10.0
 
@@ -125,24 +101,19 @@ class _StderrDrain:
                 if now - self._last_log >= self.LOG_EVERY:
                     self._last_log = now
                     log.warning("%s stderr：%s", self.tag, text[:200])
-        except Exception:  # noqa: BLE001 - 排空线程绝不能把主流程带崩
+        except (OSError, ValueError):
             pass
         finally:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError, ValueError):
                 stream.close()
 
     def tail(self) -> str:
-        """最后一行 stderr（进程异常退出时用来解释原因）。"""
         with self._lock:
             return self._last
 
 
 class Capture:
-    """arecord 子进程采集，按 20 ms 一帧产出。
-
-    默认**不开采**：只有电脑端发来 {"type":"capture","on":true} 才启动 arecord。
-    关闭时立即终止进程，麦克风不再被占用，也不会有任何音频上行。
-    """
+    """收到控制台采集指令后才占用麦克风。"""
 
     def __init__(self, device: str, loop: asyncio.AbstractEventLoop,
                  out: asyncio.Queue[bytes]) -> None:
@@ -156,8 +127,7 @@ class Capture:
         self._stderr: _StderrDrain | None = None
         self.ok = False
 
-    # 连续这么久没有一帧音频就认为 arecord 卡住了，重建子进程。
-    # 20 ms 一帧、即使全静音也会持续产帧，5 秒空白只可能是管道/设备出问题。
+    # 静音时仍会产帧，连续无数据表示采集设备或管道失去响应。
     STALL_SEC = 5.0
 
     @property
@@ -193,7 +163,6 @@ class Capture:
         log.info("启动采集：%s", " ".join(cmd))
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, bufsize=0)
-        # 必须挂排空线程：stderr 管道写满会把 arecord 卡死在 write 上（A1）
         self._stderr = _StderrDrain(proc, "arecord")
         return proc
 
@@ -204,10 +173,10 @@ class Capture:
             try:
                 proc.terminate()
                 proc.wait(timeout=1)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 try:
                     proc.kill()
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
 
     def _drain(self) -> None:
@@ -227,7 +196,7 @@ class Capture:
             try:
                 proc = self._spawn()
                 self.proc = proc
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 log.error("无法启动 arecord：%s", exc)
                 time.sleep(3)
                 continue
@@ -247,9 +216,6 @@ class Capture:
             while not self._stop.is_set() and self._active.is_set():
                 frame = self._read_exact(proc.stdout, MIC_FRAME_BYTES)
                 if len(frame) < MIC_FRAME_BYTES:
-                    # 读不满一帧：设备被拔掉，或者卡在 stderr 上（A1 的排空线程
-                    # 已经消除后者）。连续 STALL_SEC 没有任何字节时重建子进程，
-                    # 而不是让采集线程永远挂在 read 上。
                     if self._active.is_set() and not self._stop.is_set():
                         log.warning(
                             "采集无数据超过 %.0f 秒，重建 arecord（设备 %s）",
@@ -265,7 +231,7 @@ class Capture:
                 proc.terminate()
             try:
                 proc.wait(timeout=2)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
             if self.proc is proc:
                 self.proc = None
@@ -274,12 +240,7 @@ class Capture:
 
     @classmethod
     def _read_exact(cls, stream, size: int) -> bytes:
-        """管道 read(n) 可能短读，必须攒够一帧，否则会误判设备掉线。
-
-        加一个"完全没数据"的等待上限（STALL_SEC）。有数据就继续攒，
-        连续 STALL_SEC 一个字节都没有才返回已有的半帧 —— 调用方据此重建
-        arecord。分帧尺寸（640 字节）与攒帧逻辑本身没有变。
-        """
+        """管道可能短读，停滞时把已有字节交回采集线程。"""
         buf = bytearray()
         while len(buf) < size:
             if os.name == "posix":
@@ -313,21 +274,17 @@ class Capture:
 
 
 class Playback:
-    """aplay 子进程播放，支持随时清空缓冲（打断播报）。"""
 
-    # 一波音频写完后等这么久还没有新帧，就认为这一波播完了：
-    # aplay 缓冲上限 200ms（-B 200000），0.25s 足够它把尾音播干净
+    # 空闲窗口稍长于 aplay 的 200 ms 缓冲，避免尾音尚未播完就恢复采音。
     DRAIN_IDLE_SEC = 0.25
 
     def __init__(self, device: str) -> None:
         self.device = device
-        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=400)
+        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=PLAYBACK_QUEUE_BLOCKS)
         self._proc: subprocess.Popen | None = None
         self._stderr: _StderrDrain | None = None
         self._lock = threading.Lock()
         self._busy = False
-        # 播放波结束回调（playback 线程内调用，返回 None）；
-        # Agent 用它向电脑端回报 playback_done
         self.on_drain = None
         self._thread = threading.Thread(target=self._run, name="playback", daemon=True)
 
@@ -338,20 +295,19 @@ class Playback:
         cmd = [
             "aplay", "-q", "-D", self.device,
             "-f", "S16_LE", "-r", str(SPK_RATE), "-c", "1", "-t", "raw", "-",
-            "-B", "200000", "-F", "40000",
+            "-B", str(ALSA_BUFFER_US), "-F", str(ALSA_PERIOD_US),
         ]
         try:
             log.info("启动播放：%s", " ".join(cmd))
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            # 同上：不排空 stderr，aplay 告警一多就会卡住写入（A1）
             self._stderr = _StderrDrain(proc, "aplay")
             return proc
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log.error("无法启动 aplay：%s", exc)
             return None
 
-    def _sink(self, item: bytes | None) -> None:
+    def _sink(self, item: bytes) -> None:
         with self._lock:
             if self._proc is None or self._proc.poll() is not None:
                 self._proc = self._spawn()
@@ -368,7 +324,6 @@ class Playback:
     def _run(self) -> None:
         while True:
             try:
-                # 播放中给一个短的等待窗：窗内没有新帧 = 这一波推完了
                 item = self._queue.get(timeout=self.DRAIN_IDLE_SEC if self._busy else None)
             except queue.Empty:
                 self._busy = False
@@ -390,7 +345,6 @@ class Playback:
             self.flush()
 
     def flush(self) -> None:
-        """清空播放队列并重启 aplay，用于用户插话时立即闭嘴。"""
         drained = 0
         while True:
             try:
@@ -405,17 +359,16 @@ class Playback:
             try:
                 proc.terminate()
                 proc.wait(timeout=1)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 try:
                     proc.kill()
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
         if drained:
             log.info("已清空播报缓冲（%d 块）", drained)
 
     def stop(self) -> None:
-        # 原来的阻塞 put(None) 在关机瞬间队列满时会卡住整个
-        # _shutdown（aplay 已不再消费）。这里只投"尽力送达"的停止标记。
+        # 关闭时播放器可能已经退出，满队列上不可阻塞。
         try:
             self._queue.put_nowait(None)
         except queue.Full:
@@ -424,19 +377,13 @@ class Playback:
             if self._proc is not None:
                 try:
                     self._proc.terminate()
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
                 self._proc = None
 
 
 def ros_shell(inner: str, timeout: float = 12.0) -> tuple[bool, str]:
-    """在 ROS 环境里跑一条 ros2 命令，返回 (成功, 说明)。
-
-    关键：先 `set -a` 引入网关自己的 env.conf。这台机器上的 ROS 节点用的是
-    CycloneDDS + 自定义 DDS 配置，只对齐 ROS_DOMAIN_ID / RMW 是不够的——
-    新建进程会看不见任何节点，`ros2 topic pub` 一直等订阅者直到超时。
-    套用 systemd 的 EnvironmentFile（不打印任何内容）就正常了。
-    """
+    """继承网关的 CycloneDDS 配置，保证命令能发现同域订阅者。"""
     env_file = os.getenv("VOICE_ROS_ENV_FILE", "/opt/bxi/bxi_rc_ros2/env.conf")
     env = dict(os.environ)
     setup = ""
@@ -452,7 +399,7 @@ def ros_shell(inner: str, timeout: float = 12.0) -> tuple[bool, str]:
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except subprocess.TimeoutExpired:
         return False, f"ros2 命令超时（{timeout:.0f}s）：没有节点接收，检查 DDS 环境"
-    except Exception as exc:  # noqa: BLE001
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return False, str(exc)
 
     out = (proc.stdout or b"").decode("utf-8", "replace").strip()
@@ -462,27 +409,18 @@ def ros_shell(inner: str, timeout: float = 12.0) -> tuple[bool, str]:
     return True, (out or err)[:300]
 
 
-# ---------------------------------------------------------------------------
-# 动作话题：机器人编号就在网关话题名里
-#   /robot_elf3_119_gateway/control/intent  ← 119 是这台机器人的编号
-# v6.x 之前这里是写死的字符串，换一台同型号机器人（编号 82 / 112 …）之后
-# 动作全部"确认了但不动"，日志里是 ros2 等订阅者等到 12 秒超时。
-# 现在三级回落：
-#   1. 环境变量 VOICE_ROS_GATEWAY —— 控制台「一键配置机器人」按登录名解析
-#      出编号后写进 voice-agent.service，这是正常路径；
-#   2. `ros2 topic list` 实时探测（进程内缓存 10 分钟，探测失败不写缓存）；
-#   3. 老默认值兜底并打警告 —— 行为与 v6.x 完全一致，不会比原来更差。
-DEFAULT_GATEWAY_TOPIC = "/robot_elf3_119_gateway/control/intent"
 GATEWAY_RE = re.compile(r"^(/robot_[A-Za-z0-9_]+_gateway)/control/intent$")
 GATEWAY_TTL = 600.0
 _GATEWAY_CACHE: dict[str, Any] = {"topic": "", "ts": 0.0}
 
 
 def gateway_topic() -> str:
-    """当前机器人该往哪个网关话题发动作。"""
     env_value = (os.getenv("VOICE_ROS_GATEWAY") or "").strip()
     if env_value:
-        return env_value
+        if GATEWAY_RE.fullmatch(env_value):
+            return env_value
+        log.warning("VOICE_ROS_GATEWAY 不是有效的网关动作话题")
+        return ""
     now = time.monotonic()
     if _GATEWAY_CACHE["topic"] and now - _GATEWAY_CACHE["ts"] < GATEWAY_TTL:
         return str(_GATEWAY_CACHE["topic"])
@@ -495,23 +433,18 @@ def gateway_topic() -> str:
             _GATEWAY_CACHE.update(topic=topic, ts=now)
             log.info("动作话题自动探测到 %s", topic)
             return topic
-    log.warning("没探测到网关动作话题，暂时回落到 %s"
-                "（换过机器人就在服务里配 VOICE_ROS_GATEWAY）", DEFAULT_GATEWAY_TOPIC)
-    return DEFAULT_GATEWAY_TOPIC
+    log.warning("未发现网关动作话题，请检查运控服务或设置 VOICE_ROS_GATEWAY")
+    return ""
 
 
 def run_action(name: str) -> tuple[bool, str]:
-    """触发一个本体动作。
-
-    走和手机 App 完全相同的入口：/control/intent → control_safety_node →
-    /control/final → /motion_commands，不绕过安全节点直连 /motion_commands。
-
-    每个动作对应 ControlIntent 里不同的按键槽位：鼓掌/挥手/握手/敬礼在 btn_10，
-    跳舞在 btn_5，停下（normal 事件）在 btn_1。
-    """
+    """动作须经过网关的 control_safety_node。"""
     field_value = ACTION_FIELDS.get(name)
     if field_value is None:
         return False, f"未授权的动作：{name}"
+    topic = gateway_topic()
+    if not topic:
+        return False, "网关动作话题不可用，请检查运控服务或设置 VOICE_ROS_GATEWAY"
     field, value = field_value
     payload = (
         '{header: {frame_id: ""}, session_id: "voice-link", user_id: "voice-link", '
@@ -520,7 +453,7 @@ def run_action(name: str) -> tuple[bool, str]:
         f'heartbeat_only: false, height_des: 0.0, {field}: {value}}}'
     )
     inner = (
-        f"ros2 topic pub --once {gateway_topic()} "
+        f"ros2 topic pub --once {topic} "
         f"gateway_interfaces/msg/ControlIntent '{payload}'"
     )
     ok, detail = ros_shell(inner, timeout=12.0)
@@ -529,16 +462,8 @@ def run_action(name: str) -> tuple[bool, str]:
 
 
 def say_text(text: str) -> tuple[bool, str]:
-    """用机器人自带的离线 TTS 播一句话（云端合成失败时的兜底）。
-
-    整条 ros2 命令以前是 `'{{data: "{text}"}}'` 单引号拼接，
-    文本里只要有一个 `'` 就会跳出 shell 引号 —— 而 text 可以来自 ASR 歌名，
-    等于用户说一句话就能决定机器人端 shell 的内容。
-    现在把文本交给 json.dumps 生成 YAML 双引号标量（转义规则与 JSON 一致），
-    整段 payload 再交给 shlex.quote，任何引号/反斜杠都不会逃出参数边界。
-    140 字截断与空白折叠保持不变（防超长 YAML）。
-    """
-    clean = " ".join(str(text or "").split())[:140]
+    """将识别文本作为单个 ROS 消息参数交给本地 TTS。"""
+    clean = " ".join(str(text or "").split())[:LOCAL_TTS_MAX_CHARS]
     if not clean:
         return False, "空文本"
     payload = "{data: " + json.dumps(clean, ensure_ascii=False) + "}"
@@ -550,21 +475,13 @@ def say_text(text: str) -> tuple[bool, str]:
 
 
 def quiet_original_voice() -> None:
-    """停掉原厂 bxi-voice。
-
-    它是运控启动脚本（xbox 启动定义）顺带拉起的**另一个语音助手**：有自己的唤醒词、
-    自己的豆包会话、自己的离线 TTS（带男声模型）。两套一起跑的结果就是——
-    同一句话两个声音同时出来，还会互相抢麦克风。
-
-    它只是运控的子进程，停掉不影响走路和平衡；下次重启机器人程序会再被拉起，
-    所以每次启动都检查一遍。确实要保留它就加 --keep-original-voice。
-    """
+    """原厂助手由启动脚本拉起，会与语音代理争用同一个麦克风。"""
     try:
         found = subprocess.run(
             ["pgrep", "-af", "bxi-voice"],
             capture_output=True, text=True, timeout=5,
         )
-    except Exception as exc:  # noqa: BLE001
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         log.info("检查原厂语音助手失败：%s", exc)
         return
 
@@ -596,11 +513,6 @@ def quiet_original_voice() -> None:
 
 
 def display_face(name: str) -> tuple[bool, str]:
-    """只往头部屏的显示话题发一条字符串，不碰任何运动话题。
-
-    这里刻意不打日志：调用方是 FaceKeeper，每几秒续一次，
-    成功/失败都由它按"变化才说"的规则记录，否则日志会被刷屏。
-    """
     if name not in FACE_WHITELIST:
         return False, f"未授权的表情名：{name}"
     inner = (
@@ -611,18 +523,7 @@ def display_face(name: str) -> tuple[bool, str]:
 
 
 class FaceKeeper:
-    """把"当前该显示的表情"持续顶在头部屏上。
-
-    为什么需要它：`/head_face/set` 只是**临时**覆盖。桥接节点
-    （elf3_face_bridge）默认只保持 `manual_hold_sec`（5 秒），到点就回落到
-    运控状态机的 `normal → friendly`——在用户眼里就是一张没精神的沮丧脸。
-    表情下发本身没失败，只是"过期"了。
-
-    所以这里每 3 秒把当前表情重发一次，用 5 秒的保持窗口自然衔接：
-      * 没开语音时（agent 开机就在跑）也一直是待机的无奈尴尬脸；
-      * 对话中的倾听（think）能一直挂着，直到静默关闭；
-      * 电脑端断开（不在对话中）自动回到待机表情。
-    """
+    """头屏手动表情只保持五秒，代理需要定期续期。"""
 
     KEEPALIVE_SEC = 3.0     # 必须明显小于桥接层的 manual_hold_sec（5 秒）
     ERROR_LOG_SEC = 30.0    # 一直失败时不要每 3 秒报一次
@@ -640,7 +541,6 @@ class FaceKeeper:
         self._thread.start()
 
     def set(self, name: str) -> None:
-        """切换表情。同名重复调用忽略；不同名立刻下发，不等下一个心跳。"""
         if name not in FACE_WHITELIST:
             log.warning("拒绝未授权的表情名：%s", name)
             return
@@ -660,8 +560,7 @@ class FaceKeeper:
         while not self._stop.is_set():
             with self._lock:
                 name = self._desired
-            # 从"开始下发"起算周期：单次 ros2 CLI 约 1 秒，若从结束起算，
-            # 实际周期会变成 4 秒多，离 5 秒的 hold 只剩不到 1 秒余量。
+            # 发送耗时也计入周期，给屏幕的手动保持窗口留出余量。
             started = time.monotonic()
             ok, detail = display_face(name)
             now = time.monotonic()
@@ -671,7 +570,6 @@ class FaceKeeper:
                     last_ok = name
                 last_err_at = 0.0
             elif now - last_err_at > self.ERROR_LOG_SEC:
-                # 机器人刚开机时 ROS 环境可能还没就绪，这里会自己重试
                 log.warning("表情下发失败：%s（每 %.0f 秒重试）", detail, self.KEEPALIVE_SEC)
                 last_err_at = now
             self._wake.wait(max(0.5, self.KEEPALIVE_SEC - (now - started)))
@@ -679,29 +577,22 @@ class FaceKeeper:
 
 
 def ws_connect(url: str, headers: dict[str, str]):
-    """兼容 websockets 新旧版本的请求头参数名。"""
-    import inspect
-
+    """兼容 websockets 不同版本的请求头参数名。"""
     params = inspect.signature(websockets.connect).parameters
-    if "additional_headers" in params:      # websockets >= 13
-        return websockets.connect(url, max_size=None, ping_interval=20,
-                                  open_timeout=12, additional_headers=headers)
+    header_arg = "additional_headers" if "additional_headers" in params else "extra_headers"
     return websockets.connect(url, max_size=None, ping_interval=20,
-                              open_timeout=12, extra_headers=headers)
+                              open_timeout=12, **{header_arg: headers})
 
 
 class Agent:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.loop: asyncio.AbstractEventLoop | None = None
-        self.mic_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=40)
+        self.mic_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=MIC_QUEUE_FRAMES)
         self.capture: Capture | None = None
         self.playback = Playback(args.speaker)
-        # 这一波播放结束就回报电脑端：电脑端把欢迎语/提示的
-        # 静音窗口立即收口，机器人播完即可收音。旧电脑端不认识这条
-        # 消息会直接忽略，协议向后兼容。
+        # 电脑端收到播放完成回报后恢复采音。
         self.playback.on_drain = self._on_playback_drained
-        # 默认表情就是待机的无奈尴尬脸：没连上电脑端、没开语音时也是它
         self.face = FaceKeeper("awkward")
         self.ws = None
         self.connected = False
@@ -727,16 +618,16 @@ class Agent:
                 log.error("电脑端拒绝连接（HTTP %s）：访问令牌不匹配或已轮换。", code)
                 log.error("把最新令牌写入 %s 后重启服务即可。",
                           Path(__file__).resolve().with_name("token"))
-                backoff = 20.0
+                backoff = AUTH_RETRY_SEC
             except websockets.exceptions.ConnectionClosed as exc:
                 code = exc.rcvd.code if exc.rcvd else None
                 if code == 4003:
                     log.error("电脑端拒绝了令牌（4003）。请更新 %s 后重启服务。",
                               Path(__file__).resolve().with_name("token"))
-                    backoff = 20.0
+                    backoff = AUTH_RETRY_SEC
                 else:
                     log.warning("连接中断：%s", exc)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 log.warning("连接中断：%s", exc)
             self.connected = False
             log.info("%.0f 秒后重连 %s", backoff, self.args.server)
@@ -774,7 +665,6 @@ class Agent:
             finally:
                 sender.cancel()
                 self.ws = None
-                # 和电脑端断了就说明不在对话里：屏幕回到待机的无奈尴尬脸
                 self.face.set("awkward")
 
     async def _sender(self, ws) -> None:
@@ -786,11 +676,10 @@ class Agent:
                 await ws.send(frame)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log.warning("推流结束：%s", exc)
 
     def _on_playback_drained(self) -> None:
-        """Playback 线程回调：这一波音频播完了，通知电脑端（跨线程投递）。"""
         loop = self.loop
         if loop is None or loop.is_closed():
             return
@@ -801,16 +690,11 @@ class Agent:
             return
         try:
             await self.ws.send(json.dumps({"type": "playback_done"}))
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
     async def _on_control(self, raw: str) -> None:
-        """控制帧入口：整体兜底，任何一帧坏了都只丢这一帧。
-
-        以前这里没有 try/except：`hold_s` 传个非数字会 ValueError，帧是数组
-        会 AttributeError，异常穿透 `_session()` 的 async for，整条连接关闭
-        再重连（1~20 秒）。现在解析失败只记日志返回，连接保持。
-        """
+        """单条错误控制帧不能中断语音连接。"""
         try:
             msg = json.loads(raw)
         except json.JSONDecodeError:
@@ -822,7 +706,7 @@ class Agent:
             await self._dispatch_control(msg)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log.warning("控制帧处理失败（type=%s）：%s", msg.get("type"), exc)
 
     async def _dispatch_control(self, msg: dict) -> None:
@@ -833,12 +717,9 @@ class Agent:
                 self.capture.set_active(on)
             await self._report_capture()
         elif kind == "flush":
-            # terminate + wait 最坏阻塞 1 秒，不能放在事件循环里，
-            # 否则这 1 秒的麦克风帧全堆在队列里随后被丢。
+            # 等待 aplay 退出可能阻塞，麦克风推流仍须继续。
             await asyncio.to_thread(self.playback.flush)
         elif kind == "face":
-            # 交给 FaceKeeper：它负责立刻上屏 + 每 3 秒续期，
-            # 否则桥接层的 5 秒 hold 一过就掉回状态机的 friendly 脸
             self.face.set(str(msg.get("name", "")))
         elif kind == "action":
             await self._handle_action(msg)
@@ -849,19 +730,13 @@ class Agent:
             if self.ws is not None:
                 await self.ws.send(json.dumps({"type": "status", "info": {"rssi": None}}))
 
-    @staticmethod
-    def _as_float(value: Any, default: float = 0.0) -> float:
-        """控制帧里的数值字段一律走这里：类型写错就用默认值，绝不抛异常。"""
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return default
-
     async def _handle_action(self, msg: dict) -> None:
-        """只认白名单里的动作，且带冷却；结果回报给电脑端。"""
         name = str(msg.get("name") or "")
         request_id = str(msg.get("request_id") or "")
-        hold_s = self._as_float(msg.get("hold_s"), 0.0)
+        try:
+            hold_s = float(msg.get("hold_s"))
+        except (TypeError, ValueError):
+            hold_s = 0.0
         now = time.monotonic()
 
         # 停止永远优先：哪怕正在冷却、机器人正在跳舞，也必须让它立刻停
@@ -880,12 +755,14 @@ class Agent:
             await self._report_action(name, False, "不在动作白名单内", request_id)
             return
 
-        self.action_busy_until = now + ACTION_COOLDOWN.get(name, 8.0) + 1.0
+        self.action_busy_until = (
+            now + ACTION_COOLDOWN.get(name, ACTION_COOLDOWN_DEFAULT) + ACTION_COOLDOWN_MARGIN
+        )
         ok, detail = await asyncio.to_thread(run_action, name)
         await self._report_action(name, ok, detail, request_id)
         # 持续动作（跳舞）加一层兜底：电脑端断线没发停止，自己也得回 normal
         if ok and hold_s > 0:
-            self._schedule_auto_stop(min(hold_s, ACTION_HOLD_LIMIT) + 4.0)
+            self._schedule_auto_stop(min(hold_s, ACTION_HOLD_LIMIT) + AUTO_STOP_MARGIN)
 
     def _schedule_auto_stop(self, delay: float) -> None:
         self._cancel_auto_stop()
@@ -918,7 +795,7 @@ class Agent:
                 "detail": detail,
                 "request_id": request_id,
             }, ensure_ascii=False))
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
     async def _report_capture(self) -> None:
@@ -929,12 +806,12 @@ class Agent:
                 "type": "status",
                 "info": {"capturing": bool(self.capture and self.capture.active)},
             }))
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="ELF3 机器人端语音代理")
+    parser = argparse.ArgumentParser(description=f"ELF3 机器人端语音代理 {VERSION}")
     parser.add_argument("--server", default=os.getenv("VOICE_SERVER", ""),
                         help="ws://电脑IP:8770/robot 或 wss://公网地址/robot")
     parser.add_argument("--token", default="")
@@ -953,10 +830,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def resolve_token(args: argparse.Namespace) -> str:
-    """令牌优先从文件读（600 权限），避免出现在进程参数/环境里。
-
-    顺序：--token-file / VOICE_TOKEN_FILE / 同目录 token 文件 → 环境变量 → --token
-    """
+    """配对产生的令牌文件优先于服务环境变量和前台参数。"""
     candidates = []
     if getattr(args, "token_file", ""):
         candidates.append(args.token_file)
@@ -975,22 +849,26 @@ def resolve_token(args: argparse.Namespace) -> str:
     return getattr(args, "token", "") or ""
 
 
+SELFTEST_SEC = 3
+SELFTEST_PCM = "/tmp/selftest.pcm"
+
+
 def selftest() -> int:
-    """录 3 秒再放 3 秒，确认麦克风和扬声器都能用。"""
-    print("录制 3 秒…")
+    print(f"录制 {SELFTEST_SEC} 秒…")
     rec = subprocess.run(
         ["arecord", "-q", "-D", os.getenv("VOICE_MIC", "default"),
-         "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-d", "3", "/tmp/selftest.pcm"],
+         "-f", "S16_LE", "-r", str(MIC_RATE), "-c", "1", "-t", "raw",
+         "-d", str(SELFTEST_SEC), SELFTEST_PCM],
         capture_output=True,
     )
     if rec.returncode != 0:
         print("录制失败：", rec.stderr.decode("utf-8", "replace"))
         return 1
-    size = os.path.getsize("/tmp/selftest.pcm")
+    size = os.path.getsize(SELFTEST_PCM)
     print(f"录到 {size} 字节，回放中…")
     subprocess.run(
         ["aplay", "-q", "-D", os.getenv("VOICE_SPEAKER", "default"),
-         "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "/tmp/selftest.pcm"]
+         "-f", "S16_LE", "-r", str(MIC_RATE), "-c", "1", "-t", "raw", SELFTEST_PCM]
     )
     print("自检完成")
     return 0

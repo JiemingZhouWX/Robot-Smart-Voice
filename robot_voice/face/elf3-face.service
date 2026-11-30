@@ -6,8 +6,7 @@ After=network.target
 Type=simple
 User=bxi
 Environment=HOME=/home/bxi
-# 不加这两行，Python 在 systemd 下是块缓冲：日志要攒够数 KB 才刷出来，
-# 表现为"服务明明在跑却一条日志都没有"，极难排查。
+# 串口故障时 journal 需要立即收到 Python 和 ROS 日志。
 Environment=PYTHONUNBUFFERED=1
 Environment=RCUTILS_LOGGING_BUFFERED_STREAM=0
 ExecStart=/bin/bash /home/bxi/elf3_face/start_face_bridge.sh

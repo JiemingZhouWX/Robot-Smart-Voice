@@ -14,14 +14,17 @@ c755ad2aa692ee857ec3337c26f73efd  httptools-0.9.0-cp311-cp311-win_amd64.whl
 7cb326b464b75a04aa57954631097aa4  httpx-0.28.1-py3-none-any.whl
 dbf22fd8e2a0cc51c209ff093585f573  idna-3.18-py3-none-any.whl
 3d29abc8980813d112a44c2af8ed5dec  invoke-3.0.3-py3-none-any.whl
+5e03d8db3f7e4744cef73d151be33ad6  lxml-6.1.3-cp311-cp311-win_amd64.whl
 b91570387d2de3f434986b90fdb62ecd  numpy-2.3.5-cp311-cp311-win_amd64.whl
 4dc60f19e7a97b6522fb85cd8b23d312  opentelemetry_api-1.45.2-py3-none-any.whl
 a7c1c1730d4e64f30c85bc4864b17aee  paramiko-5.1.0-py3-none-any.whl
 dfc689e63af0e21be54c80938cc8ac46  pycparser-3.0-py3-none-any.whl
 36ddb76c95e4d2d1a828793cda3bb527  pydantic-2.13.4-py3-none-any.whl
 f52a9d5c041c0c8577e8c090a1e858c6  pydantic_core-2.46.4-cp311-cp311-win_amd64.whl
+ba2c759ab132fd2ae1f8991e7ab57659  pymupdf-1.28.2-cp310-abi3-win_amd64.whl
 e55d38a924ddcd2867bb19314cfde769  pynacl-1.6.2-cp38-abi3-win_amd64.whl
 d99d2fe1dd1fd4b6d837e2a754d141f5  pypinyin-0.55.0-py2.py3-none-any.whl
+f0e72a7afdf7947db39802e23b22dc13  python_docx-1.2.0-py3-none-any.whl
 fc1378d45185a1b19e9f05a9b20cc5fd  python_dotenv-1.2.4-py3-none-any.whl
 7be8d7266ad2dabb9329ca7a04ba852f  PyYAML-6.0.2-cp311-cp311-win_amd64.whl
 7ec2807e7d6f7039a97b42532008fdd8  sentencepiece-0.2.3-cp311-cp311-win_amd64.whl

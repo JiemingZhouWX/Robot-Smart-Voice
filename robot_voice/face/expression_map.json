@@ -1,9 +1,9 @@
 {
-  "version": "3.3",
-  "robot": "BXI ELF3 (elf3-82)",
+  "version": "1.0",
+  "robot": "BXI ELF3",
   "source_of_truth": "/hardware/state_machine_info (primary); simulation only when primary is stale",
   "default_expression": "awkward",
-  "_comment_state_map": "v3.3 三表情收敛：待机/保护→awkward，倾听→think，动作/表演/引导/问候→dance。",
+  "_comment_state_map": "三表情收敛：待机/保护→awkward，倾听→think，动作/表演/引导/问候→dance。",
   "state_map": {
     "normal": "awkward",
     "stand": "awkward",
@@ -38,7 +38,7 @@
     "sonic_teleop": "think",
     "sonic_zerolab": "think"
   },
-  "_comment_virtual": "v3.3：非动作事件同样收敛到三表情。",
+  "_comment_virtual": "非动作事件同样收敛到三表情。",
   "virtual_map": {
     "listening": "think",
     "low_battery": "awkward",
@@ -56,113 +56,6 @@
       "text": "安全保护 请勿靠近"
     }
   },
-  "_comment_docx": "宣传视频动作清单 14 项与已部署动作的对应关系。",
-  "docx_actions": [
-    {
-      "no": 1,
-      "action": "开机启动",
-      "state": "boot_greet",
-      "expression": "boot",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    },
-    {
-      "no": 2,
-      "action": "假装握手",
-      "state": "handshake",
-      "expression": "happy",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    },
-    {
-      "no": 3,
-      "action": "单手指向",
-      "state": "point",
-      "expression": "arrow_f",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    },
-    {
-      "no": 4,
-      "action": "请的引导手势",
-      "state": "guide",
-      "expression": "arrow_r",
-      "fallback": "point",
-      "note": "未部署；拍摄时可用 point(单手指向)+方向箭头顶替",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    },
-    {
-      "no": 5,
-      "action": "思考回应",
-      "state": "thinking",
-      "expression": "think",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    },
-    {
-      "no": 6,
-      "action": "惊讶反应",
-      "state": "surprise",
-      "expression": "surprise",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    },
-    {
-      "no": 7,
-      "action": "傲娇姿态",
-      "state": "tsundere",
-      "expression": "tsundere",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    },
-    {
-      "no": 8,
-      "action": "含羞姿态",
-      "state": "shy",
-      "expression": "shy",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    },
-    {
-      "no": 9,
-      "action": "庆祝成功",
-      "state": "celebrate",
-      "expression": "celebrate",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    },
-    {
-      "no": 10,
-      "action": "跳舞",
-      "state": "dance",
-      "expression": "dance",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    },
-    {
-      "no": 11,
-      "action": "合影姿态",
-      "state": "photo",
-      "expression": "countdown",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    },
-    {
-      "no": 12,
-      "action": "自我介绍展示",
-      "state": "self_intro",
-      "expression": "logo",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    },
-    {
-      "no": 13,
-      "action": "定点产品讲解",
-      "state": "product",
-      "expression": "product",
-      "fallback": "point",
-      "note": "未部署；表情端已就绪，可用 MSG 指令下发产品文案",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    },
-    {
-      "no": 14,
-      "action": "引领行走讲解",
-      "state": "guide_walk",
-      "expression": "arrow_f",
-      "fallback": "point",
-      "note": "依赖导航，未部署；表情端已就绪",
-      "runtime_verification": "Check /head_face/status.available_states; mapping is not deployment evidence."
-    }
-  ],
   "expressions": {
     "boot": "开机动画：闭眼 -> 睁眼 + LOGO",
     "idle": "待机：微笑 + 偶尔眨眼",

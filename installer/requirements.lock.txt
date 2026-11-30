@@ -1,18 +1,5 @@
-# ELF3 语音控制台 9.0 运行依赖（Windows x64 / CPython 3.11）
-#
-# 这份锁文件 = 开发机 conda 环境 robot_dev（Python 3.11.18，conda 25.11.1）
-# 的**完整运行时闭包**：顶层 9 个包 + 全部传递依赖，共 35 条，版本逐条写死。
-# 以前只锁顶层包，pip 会把传递依赖解到比实测环境更新的版本（例如
-# pydantic 2.13.4 被解成 2.14.3），装出来的环境和验证过的不是同一个东西。
-# 安装器装完会按这份清单逐条核对 venv 里的实际版本，对不上就报错。
-#
-# 重新生成（改版本前先在一台干净 Windows 上跑 installer/install.py 的校验）：
-#   python -m pip download -r installer/requirements.lock.txt -d installer/packages \
-#          --only-binary=:all: --no-deps -i https://pypi.tuna.tsinghua.edu.cn/simple
-# 然后重新生成 installer/packages/MANIFEST.md5：
-#   python .workbuddy/tools/lock_packages.py --write
-#
-# ── 顶层（代码直接 import）─────────────────────────────────────────────
+# ELF3 1.0 · Windows x64 / CPython 3.11
+# 重新下载离线包：python -m pip download --only-binary=:all: --no-deps -r installer/requirements.lock.txt -d installer/packages
 fastapi==0.162.2
 uvicorn==0.54.0
 websockets==17.4
@@ -22,7 +9,9 @@ sentencepiece==0.2.3
 pypinyin==0.55.0
 paramiko==5.1.0
 httpx==0.28.1
-# ── 传递依赖 ───────────────────────────────────────────────────────────
+PyMuPDF==1.28.2
+python-docx==1.2.0
+# 间接依赖
 annotated-doc==0.0.5
 annotated-types==0.7.0
 anyio==4.14.1
@@ -37,6 +26,7 @@ httpcore==1.0.9
 httptools==0.9.0
 idna==3.18
 invoke==3.0.3
+lxml==6.1.3
 opentelemetry-api==1.45.2
 pycparser==3.0
 pydantic==2.13.4

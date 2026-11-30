@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="light" />
 <title>启动 · 实时语音控制台</title>
 <link rel="icon" href="data:," />
-<link rel="stylesheet" href="/launcher.css?v=18" />
+<link rel="stylesheet" href="/launcher.css?v=1.0" />
 </head>
 <body data-view="start" data-phase="idle">
 
@@ -31,8 +31,6 @@
       <span class="crumb" id="crumb-2"><i>02</i>访问令牌</span>
       <span class="crumb-line" aria-hidden="true"></span>
     </nav>
-
-    <!-- ==================== 一级菜单：服务开关 ==================== -->
     <section class="panel" id="plate-start" aria-labelledby="start-title">
 
       <div class="panel-head" style="--i:0">
@@ -94,8 +92,6 @@
         <li data-step="ready"><i>02</i><span>服务就绪</span><b class="mark"></b></li>
         <li data-step="token"><i>03</i><span>生成访问令牌</span><b class="mark"></b></li>
       </ol>
-
-      <!-- 退出启动器：没有服务在跑时才显示；有服务时圆形按钮一步做完 -->
       <div class="plate-exit" id="plate-exit" style="--i:6">
         <button class="quit" id="btn-quit" type="button" aria-haspopup="dialog">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v8" /><path d="M7.2 6.6a7.5 7.5 0 1 0 9.6 0" /></svg>
@@ -103,8 +99,6 @@
         </button>
       </div>
     </section>
-
-    <!-- ==================== 二级菜单：访问令牌 ==================== -->
     <section class="panel" id="plate-token" aria-labelledby="token-title" hidden>
 
       <div class="panel-head" style="--i:0">
@@ -139,8 +133,6 @@
           <svg class="arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6.5 18.5 12 13 17.5" /></svg>
         </button>
       </div>
-
-      <!-- 撤掉原来那行页脚，返回键落下来占它的位置 -->
       <div class="token-exit" style="--i:5">
         <button class="btn back" id="btn-back" type="button">
           <svg class="ico-back" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M4 12h9M4 17h9M17 7l3 5-3 5" /></svg>
@@ -155,15 +147,13 @@
     <span class="ver mono" id="foot-ver">—</span>
   </footer>
 </div>
-
-<!-- 退出确认：写清楚会关掉什么，避免误点把服务一起带走 -->
 <div class="quit-mask" id="quit-mask" hidden>
   <div class="quit-box" role="dialog" aria-modal="true" aria-labelledby="quit-title">
     <button class="quit-x" id="quit-x" type="button" aria-label="关闭">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5 17.5 17.5M17.5 6.5 6.5 17.5" /></svg>
     </button>
     <span class="quit-eyebrow mono">EXIT</span>
-    <h2 id="quit-title">退出启动器</h2>
+    <h2 id="quit-title" tabindex="-1">退出启动器</h2>
     <ul class="quit-list" id="quit-list"></ul>
     <p class="quit-ask" id="quit-ask">确认关闭启动器？</p>
     <p class="quit-err" id="quit-err" hidden></p>
@@ -175,6 +165,6 @@
   </div>
 </div>
 
-<script src="/launcher.js?v=21"></script>
+<script src="/launcher.js?v=1.0"></script>
 </body>
 </html>

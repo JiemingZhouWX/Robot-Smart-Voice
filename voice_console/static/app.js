@@ -1,23 +1,17 @@
-/* 实时语音控制台 —— 前端逻辑（无构建、原生脚本） */
-
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
-let BOOT = null;
 let CFG = null;
 let CATALOG = [];
 let activeModel = "doubao";
 let STATE = {};
-let consoleWS = null;          /* 之前漏了这句声明，第一次 connectConsole 就抛
-                                   ReferenceError，WebSocket 从来没连上过——这是
-                                   "按钮点了没反应、必须手动刷新" 的根源 */
+let consoleWS = null;
 let sessionStartedAt = 0;
 let pendingUser = null;
 let pendingAssistant = null;
 let authed = false;
-let robotUrl = null;
 
-/* ---------------- 通用 ---------------- */
+/* 通用 */
 function toast(message, bad = false) {
   const el = $("#toast");
   el.textContent = message;
@@ -27,7 +21,7 @@ function toast(message, bad = false) {
   el._timer = setTimeout(() => (el.hidden = true), 2600);
 }
 
-/* ---------------- 登录 ---------------- */
+/* 登录 */
 function setTokenVisible(show) {
   const input = $("#login-token");
   const btn = $("#login-reveal");
@@ -136,14 +130,14 @@ async function api(path, options = {}) {
   }
 }
 
-/* ---------------- 启动 ---------------- */
+/* 启动 */
 let loopsStarted = false;
 
 async function boot() {
   const data = await api("/api/bootstrap");
   if (!data || !data.config) return;   // 401 已自动弹出登录框
   authed = true;
-  BOOT = data;
+
   CFG = data.config;
   CATALOG = data.catalog;
   activeModel = CFG.models.active || "doubao";
@@ -185,8 +179,7 @@ async function boot() {
 async function refreshRobotUrl() {
   const res = await api("/api/robot/url");
   if (res && res.lan) {
-    robotUrl = res;
-    /* 后端不再下发明文令牌，只回掩码；完整值在启动器令牌页 */
+
     $("#url-token").textContent =
       res.token_masked || (res.token_set ? "已配置（见启动器令牌页）" : "—");
   }
@@ -202,7 +195,6 @@ function renderTabs() {
     /* 有些模型是"另一条链路也离不开它"的（千问同时负责资料库要点提炼），
        catalog 里标 required 就在标签上挂一枚「必填」，别让人以为换回豆包就能不填。 */
     if (item.required) btn.classList.add("is-required");
-    // 模型卡只显示模型名，不再带厂商 / 协议类型等附加信息
     btn.innerHTML =
       `<span class="tab-dot" aria-hidden="true"></span><b>${item.short || item.name}</b>` +
       (item.required ? `<span class="tab-badge">必填</span>` : "");
@@ -216,10 +208,6 @@ function renderTabs() {
     };
     wrap.appendChild(btn);
   });
-}
-
-function modelMeta() {
-  return CATALOG.find((m) => m.id === activeModel);
 }
 
 function modelCfg() {
@@ -243,7 +231,7 @@ async function readClipboardText() {
 }
 
 function renderModel() {
-  const meta = modelMeta();
+  const meta = catalogById(activeModel);
   const cfg = modelCfg();
 
   /* 连接字段 */
@@ -291,9 +279,9 @@ function renderModel() {
       if (cfg.has_key) {
         input.title = "已保存，留空或保持原样不会覆盖";
         input.dataset.masked = cfg.api_key_masked || "";
-        /* 以前清空 Key 不可能 —— 短 Key 的掩码是 "••••"，
-           后端见到空串或含 "••" 就保留原值。这里给一个显式「清除」按钮，
-           用 api_key_clear 明确告诉后端"就是要清空"。 */
+        /* 清空 Key 要靠显式的「清除」按钮 —— 短 Key 的掩码是 "••••"，
+           后端见到空串或含 "••" 就保留原值，光把输入框删空不管用。
+           按钮发 api_key_clear，明确告诉后端"就是要清空"。 */
         clearBtn = document.createElement("button");
         clearBtn.type = "button";
         clearBtn.className = "key-clear";
@@ -311,11 +299,9 @@ function renderModel() {
     }
     fields.appendChild(label);
     label.appendChild(input);
-    /* 字段说明与操作按钮同排 —— 说明在左、按钮在右。
-       以前说明单独占一行、按钮单独占一行，中间空一大块，视觉上是断开的。
-       只要这枚字段带按钮，就一律包进 .field-foot（说明可有可无）。
-       以前"有说明"走 foot、"没说明"把按钮直接挂到 .field 上，两条路径的
-       margin 和行高不一样，切模型时这一块高度会跳 2px、按钮也跟着上下移。 */
+    /* 字段说明与操作按钮同排，说明在左、按钮在右。
+       带按钮的字段一律包进 .field-foot，两条路径的 margin 和行高才一致，
+       切模型时这一块不会跳。 */
     if (tools) {
       const foot = document.createElement("div");
       foot.className = "field-foot";
@@ -368,13 +354,9 @@ function catalogById(id) {
 }
 
 /* ---------------- 语速倍率 ----------------
-   两种模型共用一根滑杆，只讲「倍率」，不再让用户理解 -50/100 或 speech_rate。
-   刻度用对数：0.5× / 1.0× / 2.0× 正好落在左端 / 中点 / 右端，
-   拖动时「减半」和「加倍」占的行程一样长，1.0 也就在正中间。
-   豆包后端存 -50~100 的整数 speed，catalog 里用 store="percent" 标记，
-   由这里换算回 (倍率 - 1) × 100；千问直接存倍率。
-   滑杆位置仍然连续，但落到倍率时按 catalog 的 step（0.1）吸附，
-   只会出现 0.5 / 0.6 … 2.0，界面上不再出现 1.07× 这种无级值。 */
+   两种模型共用一根滑杆，只讲倍率。刻度用对数，0.5× / 1.0× / 2.0× 落在
+   左端 / 中点 / 右端，1.0 正好在中间。豆包后端存 -50~100，catalog 里用
+   store="percent" 标记，这里换算；千问直接存倍率。落值时按 step 吸附。 */
 function rateBounds(p) {
   return { min: Number(p.min ?? 0.5), max: Number(p.max ?? 2) };
 }
@@ -485,10 +467,9 @@ function buildParam(p, value) {
       grid.appendChild(chip);
     });
 
-    /* 不再有"默认音色"：只把当前选中的那个标成「当前」 */
     function sync() {
       let v = input.value.trim();
-      /* 旧配置里可能存着已下线的音色（清单从 9 个收到 2 个）：
+      /* 配置里可能存着不在清单里的音色：
          回落到清单第一项，让界面状态真实可读；保存时会走一次正常的切换流程 */
       if (chips.length && !chips.some((c) => c.dataset.value === v)) {
         v = chips[0].dataset.value;
@@ -637,7 +618,7 @@ function buildParam(p, value) {
 }
 
 function collectModel() {
-  const meta = modelMeta();
+  const meta = catalogById(activeModel);
   const cfg = modelCfg();
   const out = {};
 
@@ -648,7 +629,6 @@ function collectModel() {
     out[f.key] = value;
     if (f.key !== "api_key") return;
     if (el.dataset.clear === "1") {
-      /* 显式清除：空串 + 明确标记，后端不再靠掩码猜 */
       out.api_key = "";
       out.api_key_clear = true;
     } else if (cfg.has_key && (!value || value === (el.dataset.masked || ""))) {
@@ -679,7 +659,7 @@ function collectModel() {
   return out;
 }
 
-/* ---------------- 人设（两个模型共用一份） ---------------- */
+/* 人设：两个模型共用一份 */
 function renderPersona() {
   const area = $("#persona-text");
   if (!area) return;
@@ -695,10 +675,10 @@ function updatePersonaCount() {
   el.textContent = `${area.value.trim().length} 字`;
 }
 
-/* ---------------- 唤醒词（标签式增删） ----------------
-   以前是一个输入框 + 「多个用逗号分隔」，现场得记格式，改一个词要找逗号。
-   现在一个词一颗标签：输入后按回车（或逗号）添加，点标签上的 × 删除。
-   配置里仍是 wake.words 数组，后端一行没改。 */
+/* ---------------- 唤醒词：标签式增删 ----------------
+   不用「多个用逗号分隔」的输入框：现场得记格式，改一个词要找逗号。
+   一个词一颗标签，输入后按回车（或逗号）添加，点标签上的 × 删除。
+   配置里仍是 wake.words 数组，后端没变。 */
 const WAKE_MAX_WORDS = 6;
 let wakeWords = [];
 
@@ -824,11 +804,14 @@ function bindWakeWords() {
   }
 }
 
+const WAKE_THRESHOLD_STEP = 0.05;
+const WAKE_THRESHOLD_MAX = 0.5;
+
 function clampWakeThreshold(value) {
   const n = Number(value);
   const v = Number.isFinite(n) ? n : 0.1;
-  const snapped = Math.round(v / 0.05) * 0.05;
-  return Number(Math.min(0.5, Math.max(0.05, snapped)).toFixed(2));
+  const snapped = Math.round(v / WAKE_THRESHOLD_STEP) * WAKE_THRESHOLD_STEP;
+  return Number(Math.min(WAKE_THRESHOLD_MAX, Math.max(WAKE_THRESHOLD_STEP, snapped)).toFixed(2));
 }
 
 function renderWakeThreshold(value) {
@@ -868,7 +851,7 @@ function renderGreetingStatus(g) {
   }
 }
 
-/* ---------------- 地区与天气 ---------------- */
+/* 地区与天气 */
 function renderRegion() {
   const box = $("#region-city");
   if (!box) return;
@@ -891,7 +874,7 @@ function renderRegion() {
 }
 
 /* 缓存有效期收敛成三档，滑杆位置 0 / 1 / 2 与下面三个刻度一一对应。
-   旧配置里可能是 3~60 的任意值，读出来时吸附到最近的一档。 */
+   配置里可能是 3~60 的任意值，读出来时吸附到最近的一档。 */
 const WEATHER_TTL_STOPS = [10, 20, 30];
 
 function weatherTtlIndex(minutes) {
@@ -928,7 +911,6 @@ function renderRegionSummary(region) {
       || region.city;
     chip.textContent = label;
     chip.classList.add("ok");
-    /* 界面上不再露坐标，副标题只留区县，更新时间单独一行 */
     sub.textContent = region.district || "已保存";
     if (updated) {
       updated.textContent = region.updated ? `更新于 ${region.updated.slice(5, 16)}` : "—";
@@ -970,8 +952,6 @@ function renderWeather(payload) {
       <span class="wc-src">${escapeHtml(w.source || "")} · ${escapeHtml(when)}${flags.length ? " · " + flags.join(" / ") : ""}</span>
     </div>`;
   if (status) {
-    /* 来源与刷新时间已经在卡片右下角写了一次，这里不再重复；
-       这一行只留给"正在取数 / 取不到"这类临时状态 */
     status.textContent = "";
   }
 }
@@ -982,8 +962,8 @@ async function loadWeather(refresh = false) {
     renderWeather({ error: "设置地区后这里会显示当前天气" });
     return;
   }
-  /* 立即刷新按界面上当前选中的数据源取数。以前固定读已保存的配置，
-     下拉里选了 wttr.in 再点刷新，看到的还是 open-meteo，像是点了没反应 */
+  /* 立即刷新按界面上当前选中的数据源取数，不读已保存的配置 ——
+     否则下拉里选了 wttr.in 再点刷新，看到的还是 open-meteo，像是点了没反应 */
   const source = weatherSourceValue();
   const saved = weatherSourceValue(CFG.weather && CFG.weather.source);
   const query = new URLSearchParams({ source });
@@ -1047,9 +1027,6 @@ async function locateRegion() {
   status.textContent = res.note || "已填好，确认后点「保存地区」";
 }
 
-/* 天气开关 / 数据源 / 缓存时长原来跟着右上角「保存设置」落盘，
-   那个键现在只在语音模型页出现，这里给天气卡片自己的保存键。
-   只提交 weather 这一段，不动地区、也不动别处未保存的输入。 */
 async function saveWeatherSettings() {
   const btn = $("#btn-weather-save");
   const status = $("#weather-status");
@@ -1081,10 +1058,7 @@ function bindRegion() {
   if (wsave) wsave.onclick = saveWeatherSettings;
 }
 
-/* ---------------- 保存 / 测试 ---------------- */
-/* 顶部「保存设置」只负责语音模型这一页。
-   以前它把唤醒词、会话、天气、人设一起打包，别的分页没保存的输入会被顺手写掉。
-   现在那些分页各有自己的保存键，顶部按钮不再跨页提交。 */
+/* 保存 / 测试 */
 function collectModelPayload() {
   return { models: { active: activeModel, [activeModel]: collectModel() } };
 }
@@ -1113,7 +1087,7 @@ async function refreshConfigFromServer() {
   const fresh = await api("/api/bootstrap");
   if (fresh && fresh.config) {
     CFG = fresh.config;
-    BOOT = fresh;
+
     activeModel = CFG.models.active || activeModel;
     renderTabs();
     renderModel();
@@ -1139,9 +1113,7 @@ async function saveConfig(payload) {
   }
 }
 
-/* 分页保存。
-   /api/config 是深合并 patch，只把自己这一段交上去就行 —— 不用再借
-   「保存设置」把别处还没保存的输入一起捎走，也不会误触发换模型确认弹窗。 */
+// 只提交当前卡片的字段，保留其他分页尚未提交的编辑。
 async function savePatch(patch, okText = "设置已保存") {
   const res = await api("/api/config", { method: "POST", body: JSON.stringify(patch) });
   if (res.ok) {
@@ -1154,18 +1126,12 @@ async function savePatch(patch, okText = "设置已保存") {
 }
 
 let pendingSavePayload = null;
-/* 这次弹窗只为「人设」而开：文案（标题之外的按钮 / toast）要跟着变，
-   别再对着人设说「切换模型」 */
 let pendingSwitchPersonaOnly = false;
 
-/* 人设卡里的「保存人设」和右上角「保存设置」走同一条链路——
-   同一份 payload、同一套"换模型/换音色/改人设要不要重建会话"的确认弹窗，
-   不另开一个只存人设的后门接口。 */
 async function saveAllSettings() {
   const payload = collectModelPayload();
   const diff = detectModelSwitch(payload);
   if (diff.provider || diff.voice || diff.persona) {
-    // 模型/音色/人设变化 → 弹窗确认，一键自动完成切换全流程
     pendingSavePayload = payload;
     pendingSwitchPersonaOnly = false;
     openSwitchModal(diff);
@@ -1176,11 +1142,6 @@ async function saveAllSettings() {
 
 $("#btn-save").onclick = saveAllSettings;
 
-/* 人设卡只提交人设自己。
-   以前这里挂的是 saveAllSettings：点一次「保存人设」，模型 Key、唤醒词、
-   会话、天气会跟着一起落盘，别的页面上没保存的输入会被顺手写掉。
-   现在单独走 { persona } 这一段；只有真的在对话中、需要重建会话时，
-   才复用切换弹窗确认一次。 */
 async function savePersona() {
   const area = $("#persona-text");
   const text = area ? area.value.trim() : "";
@@ -1206,7 +1167,6 @@ if (personaSaveBtn) personaSaveBtn.onclick = savePersona;
 
 /* 切换耗时预估：先本地秒算一个立刻显示，再用服务端的历史统计覆盖。
    服务端统计存在 data/switch_stats.json，每次真正切换完都会记一条实测。 */
-let pendingEstimate = null;
 let etaTimer = null;
 let etaStart = 0;
 let etaBlocking = 0;
@@ -1241,7 +1201,6 @@ function resetEta() {
   etaTimer = null;
   etaStart = 0;
   etaBlocking = 0;
-  pendingEstimate = null;
   setEtaProgress(0);
   const list = $("#switch-eta-parts");
   if (list) list.innerHTML = "";
@@ -1255,7 +1214,6 @@ function resetEta() {
 
 function applyEstimate(plan) {
   if (!plan || !plan.ok) return;
-  pendingEstimate = plan;
   etaBlocking = Number(plan.blocking || plan.seconds || 0);
 
   const main = $("#switch-eta-main");
@@ -1537,8 +1495,6 @@ $("#btn-greeting-synth").onclick = async () => {
   }
 };
 
-/* 会话行为（本机播放 / 表情联动 / 静默收起）原来也搭右上角「保存设置」，
-   现在那个键只在语音模型页出现，这里给这一块自己的保存键。 */
 $("#btn-session-save").onclick = async () => {
   const btn = $("#btn-session-save");
   const box = $("#session-status");
@@ -1559,7 +1515,7 @@ $("#btn-session-save").onclick = async () => {
   }
 };
 
-/* ---------------- 业务问答资料（QA） ---------------- */
+/* 业务问答资料（QA） */
 let qaDocs = [];
 let qaPollTimer = null;
 
@@ -1590,8 +1546,6 @@ function renderQa(docs, stats) {
   qaDocs = docs || [];
   const statsEl = $("#qa-stats");
   if (statsEl) {
-    /* 文档用「份」这个通用量词，不再用「篇」——这里不只放文章，
-       PDF 手册、docx 流程都算一份资料。 */
     statsEl.textContent =
       `共 ${stats.total || 0} 份文档 · ${stats.enabled || 0} 份参与回答`;
   }
@@ -1728,9 +1682,6 @@ function pollQa() {
 
 $("#btn-qa-upload").onclick = () => $("#qa-file").click();
 
-/* 要点提炼固定用千问的 Key，这里直接把人送到「语音模型 → 千问」，
-   省得自己找。只切页 + 聚焦，不代替用户保存。
-   提示语用书面表述，「本页」指跳转后看到的这一页，不用口语化的指代说法。 */
 $("#btn-qa-goto-key").onclick = () => {
   activateConfigTab("model");
   activeModel = "qwen";
@@ -1776,7 +1727,7 @@ $("#qa-file").onchange = async (e) => {
   pollQa();
 };
 
-/* ---------------- 音乐库 ---------------- */
+/* 音乐库 */
 let musicTracks = [];
 let musicPayload = null;
 let musicQuery = "";
@@ -1800,7 +1751,6 @@ function renderMusic(payload) {
   musicPayload = payload;
   musicTracks = payload.tracks || [];
   const stats = payload.stats || {};
-  /* 存储位置只在填写框里出现一次，不再用 chip / "当前已保存"重复展示 */
   /* 填写框显示绝对路径（配置里仍然存 data/music 这种相对形式），
      用户能把这段路径直接粘到资源管理器里核对文件在哪。 */
   const dir = stats.dir_abs || stats.dir || "";
@@ -1866,7 +1816,7 @@ function renderTrackList() {
   const keyword = musicQuery.trim().toLowerCase();
   const tracks = musicTracks.filter((t) => {
     if (!keyword) return true;
-    /* 别名已下线，搜索只看歌名 / 歌手 / 文件名 */
+    /* 别名已去掉，搜索只看歌名 / 歌手 / 文件名 */
     const bag = [t.title, t.artist, t.file]
       .filter(Boolean).join(" ").toLowerCase();
     return bag.includes(keyword);
@@ -1984,7 +1934,7 @@ function applyMusicState(state) {
   });
 }
 
-/* ---- 上传 ---- */
+/* 上传 */
 function showUploadRow(file) {
   const box = $("#music-uploads");
   box.hidden = false;
@@ -2222,7 +2172,7 @@ $("#me-save").onclick = async () => {
   renderMusic(res);
 };
 
-/* ---------------- 启停 ---------------- */
+/* 启停 */
 $("#btn-power").onclick = async () => {
   const btn = $("#btn-power");
   btn.disabled = true;
@@ -2285,7 +2235,7 @@ $("#btn-clear").onclick = () => {
   pendingAssistant = null;
 };
 
-/* ---------------- WebSocket 状态通道 ---------------- */
+/* WebSocket 状态通道 */
 function connectConsole() {
   if (consoleWS && consoleWS.readyState <= 1) return;   // 已经在连着，别重复开
   const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -2299,7 +2249,6 @@ function connectConsole() {
     else if (msg.t === "wave") applyWave(msg.data);
     else if (msg.t === "log") pushLog(msg.data);
     else if (msg.t === "asr") applyAsr(msg.data);
-    else if (msg.t === "speaking") setSpeaking(msg.data.on);
     else if (msg.t === "wake") toast(`唤醒命中：${msg.data.word}`);
     else if (msg.t === "vad") {
       if (msg.data.event === "speech_started") finalizeBubbles();
@@ -2325,7 +2274,7 @@ function connectConsole() {
   };
 }
 
-/* ---------------- 当前连接机器人 ---------------- */
+/* 当前连接机器人 */
 /* 状态来源是服务端快照里的 robots 段：list 里既好在线的也有离线的（见过的），
    active 表示它正拿着通道。界面只做三件事：说清现在谁在应答、让用户换人、
    换人前把"会断掉上一台"讲明白。 */
@@ -2463,8 +2412,6 @@ function applyState(data) {
   const curName = robots.current_name || "";
   robotChip.classList.toggle("on", Boolean(data.robot_online));
   robotChip.classList.toggle("bad", !data.robot_online);
-  /* 顶栏要能一眼看出"现在是谁在应答"：多台机器人共存时，光写"机器人在线"
-     根本分不清是哪一台。没选定时退回原来的说法。 */
   const chipText = data.robot_online
     ? curName || "机器人在线"
     : robots.picked && curName
@@ -2478,9 +2425,12 @@ function applyState(data) {
   const link = data.link || {};
   const netChip = $("#chip-net");
   const netLabel = { lan: "局域网直连", public: "跨网隧道" }[link.mode] || "局域网直连";
-  netChip.classList.toggle("on", Boolean(link.mode === "bt" || tunnelUrl));
+  netChip.classList.toggle("on", Boolean(tunnelUrl));
   netChip.title = link.url ? `机器人连 ${link.url}` : "";
-  netChip.innerHTML = `<i class="dot"></i>${netLabel}${link.auto ? " · 自动" : ""}${link.tls?.enabled ? " · 加密" : ""}`;
+  const encrypted = link.mode === "public"
+    ? link.url?.startsWith("wss://")
+    : link.tls?.enabled && link.tls.cert && !link.tls.error;
+  netChip.innerHTML = `<i class="dot"></i>${netLabel}${encrypted ? " · 加密" : ""}`;
   renderLinkTls(link.tls);
 
   /* 模型芯片：只显示模型名称，不带厂商 / 协议 / 音色 ID 等附加信息；
@@ -2525,9 +2475,7 @@ function applyState(data) {
     else vbWord.textContent = "";
   }
 
-  /* 优先用 link.lan_url —— 开了局域网 TLS 它是 wss://主机名:8443/robot，
-     而老字段 lan_url 仍是 ws://<本机IP>:<端口>/robot（保留原义给老脚本用）。 */
-  $("#url-lan").textContent = link.lan_url || data.lan_url || "—";
+  $("#url-lan").textContent = link.lan_url || "—";
   $("#url-public").textContent = data.tunnel?.ws || "未开启";
   $("#url-console").textContent = data.tunnel?.console || "未开启";
 
@@ -2560,18 +2508,12 @@ function applyState(data) {
   if (data.last_error && data.state === "error") toast(data.last_error, true);
 }
 
-/* ---------------- 波形（底部语音条） ---------------- */
+/* 波形（底部语音条） */
 let waveBuffer = new Array(96).fill(0);
-let speaking = false;
 
 function applyWave(data) {
   if (!data) return;
   waveBuffer = data.wave && data.wave.length ? data.wave : waveBuffer;
-  speaking = data.spk > 0.02;
-}
-
-function setSpeaking(on) {
-  speaking = Boolean(on);
 }
 
 function startWaveLoop() {
@@ -2657,7 +2599,7 @@ function startWaveLoop() {
   requestAnimationFrame(draw);
 }
 
-/* ---------------- 对话记录 ---------------- */
+/* 对话记录 */
 function finalizeBubbles() {
   pendingUser = null;
   pendingAssistant = null;
@@ -2770,14 +2712,16 @@ function applyAsr(data) {
   scrollChat();
 }
 
-/* ---------------- 日志 ---------------- */
+/* 日志 */
+const LOG_LINE_LIMIT = 200;
+
 function pushLog(item) {
   const box = $("#logs");
   const line = document.createElement("div");
   line.className = item.level === "error" ? "error" : item.level === "warn" ? "warn" : "";
   line.innerHTML = `<span class="t">${item.t}</span>${escapeHtml(item.msg)}`;
   box.appendChild(line);
-  while (box.children.length > 200) box.removeChild(box.firstChild);
+  while (box.children.length > LOG_LINE_LIMIT) box.removeChild(box.firstChild);
   box.scrollTop = box.scrollHeight;
 }
 
@@ -2785,7 +2729,7 @@ function escapeHtml(text) {
   return String(text).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 }
 
-/* ---------------- 隧道 ---------------- */
+/* 隧道 */
 /* 隧道开关并入「连接方式」——切到公网自动开启、切到局域网自动关闭，
    界面上不再单独放「开启跨网隧道 / 关闭隧道」两颗按钮（/api/tunnel/* 保留给
    启动器与脚本兜底）。 */
@@ -2799,7 +2743,7 @@ $("#btn-rotate").onclick = async () => {
   if (btn) btn.disabled = false;
   if (res.ok) {
     /* 令牌值仍按掩码显示（完整值在启动器令牌页），这里只提示下一步动作 */
-    robotUrl = null;
+
     await refreshRobotUrl();
     toast("令牌已轮换，请点击「一键接入机器人」把新令牌写入机器人");
   } else {
@@ -2807,22 +2751,19 @@ $("#btn-rotate").onclick = async () => {
   }
 };
 
-/* 局域网 TLS：只读展示。开关在 data/config.json 的 link.lan.tls，
-   界面上不做切换 —— 开了 TLS 却没起 Caddy 会直接把机器人挡在门外，
-   这种"一步错就断链"的开关不适合放在顺手能点到的地方。 */
 function renderLinkTls(tls) {
   if (!tls) return;
   const on = Boolean(tls.enabled);
+  const pending = on && !tls.cert && !tls.error;
   const chip = $("#tls-chip");
   if (chip) {
-    chip.textContent = on ? (tls.error ? "已启用 · 证书缺失" : "已启用 · 加密") : "未启用";
-    chip.className = "link-chip " + (on ? (tls.error ? "bad" : "on") : "");
+    chip.textContent = !on ? "未启用" : pending ? "检测中" : tls.error ? "加密服务未就绪" : "已启用 · 加密";
+    chip.className = "link-chip " + (!on || pending ? "" : tls.error ? "bad" : "on");
   }
   const san = $("#tls-san");
-  if (san) san.textContent = (tls.san || []).join("、") || (on ? "证书还没生成" : "—");
+  if (san) san.textContent = (tls.san || []).join("、") || "—";
   const days = $("#tls-days");
   if (days) {
-    /* tls internal 的叶子只有 12 小时，只报整天会一路是 0 天，像个故障 */
     days.textContent = !tls.cert
       ? "—"
       : tls.days < 0
@@ -2833,29 +2774,24 @@ function renderLinkTls(tls) {
   }
   const fp = $("#tls-fp");
   if (fp) {
-    /* 指纹与访问令牌同款掩码显示（前4…后4），完整值放进悬停提示备查。
-       后端下发完整 64 位 SHA-256；老快照只有 8 位时同样按两端截取。 */
     const full = String(tls.fingerprint || "");
     fp.textContent = full ? `${full.slice(0, 4)}…${full.slice(-4)}` : "—";
     fp.title = full ? `完整指纹 ${full}` : "";
   }
   const hint = $("#tls-hint");
   if (hint) {
-    hint.textContent = tls.error
-      ? tls.error
-      : "更换网络环境无需重新签发证书，证书到期后由系统自动补发";
+    hint.textContent = tls.error || (pending
+      ? "正在校验本机加密服务的证书"
+      : "更换网络环境无需重新签发证书，证书到期后由系统自动补发");
   }
 }
 
-/* ---------------- 机器人连接（SSH 保存 / 清空 / 测试） ---------------- */
+/* 机器人连接：链路 + SSH 保存 / 清空 / 测试 */
 let LINK = null;
 
-/* SSH 信息只在本页填一次，所有写机器人的操作都从这一份取用。
-   * 保存 = 先真实登录一次验通，再按「记住登录名和密码」决定落本机配置还是
-     只留在控制台进程内存（启动器手动关闭即失效）；
-   * sshReady 表示"手里有一套确认可用的 SSH 信息"，同步地址、切换接入方式、
-     一键接入 / 一键配置都先看它；
-   * 改了登录名或密码就回到未保存状态 —— 不拿改了一半的信息去写机器人。 */
+/* SSH 信息只在本页填一次，写机器人的操作都从这里取。
+   sshReady 表示手里有一套验过的信息，同步地址、切换模式、一键接入都先看它；
+   改了登录名或密码就回到未保存状态，不拿改了一半的信息去写机器人。 */
 let sshReady = false;
 let sshDirty = false;
 
@@ -2932,7 +2868,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 function linkModeLabel(mode) {
-  return { "": "自动", lan: "局域网", public: "公网" }[mode] || mode;
+  return { lan: "局域网", public: "公网" }[mode] || mode;
 }
 
 function renderModeCards(effective) {
@@ -2948,9 +2884,6 @@ function applyLink(data) {
   LINK = data;
   const effective = data.effective || "lan";
   renderModeCards(effective);
-
-  /* 右侧只保留地址胶囊，不再显示当前连接模式。 */
-  /* 「机器人当前要连」一行已随界面精简删除，地址统一看「连接地址」分区。 */
 
   /* 切换说明固定放在「接入方式与连接地址」标题下方，
      与「机器人连接」的说明同款；链路报错另起一行，不覆盖说明。 */
@@ -2996,10 +2929,9 @@ async function loadLink() {
 }
 
 /* 切换接入模式前先确认网络环境。
-   切换这个动作本身要用 SSH 连上机器人改写 VOICE_SERVER 并重启服务，
-   而 SSH 只在两端处于同一局域网时通得了 —— 所以不论切到局域网还是公网，
-   前提都是「本机与机器人现在处在同一局域网」；公网只是切换完成后机器人
-   改用公网地址回连，不代表切换时可以跨网操作。两条卡片共用一句说明。 */
+   切换本身要用 SSH 连机器人改写 VOICE_SERVER 并重启服务，而 SSH 只在
+   两端处于同一局域网时通得了；公网只决定切换后机器人回连的地址。
+   两条卡片共用一句说明。 */
 const MODE_CONFIRM_TEXT =
   "切换接入模式需通过 SSH 连接机器人写入配置，请确认本机与机器人处于同一局域网";
 
@@ -3041,11 +2973,9 @@ $$("#link-modes .mode-card").forEach((card) => {
 });
 
 /* SSH 三颗按钮
-   保存 —— 先真实登录一次机器人验通，再按「记住登录名和密码」决定落本机配置
-            还是只留在进程内存；成功保留两框内容（密码回圆点），失败只清密码；
-   清空 —— 清掉两框与已保存的密码；
-   测试 —— 只验连通性，不写任何东西。
-   三者都是一次性连接，验证完就断开，不留常驻 SSH 会话。 */
+   保存：真实登录一次验通，再按「记住登录名和密码」决定落盘还是只留内存；
+   清空：清掉两框与已保存的密码；测试：只验连通性，不写任何东西。
+   三者都是一次性连接，验完就断，不留常驻 SSH 会话。 */
 async function ensureSshInput() {
   const login = sshLogin();
   if (!login) {
@@ -3141,12 +3071,7 @@ $("#btn-ssh-eye").onclick = () => setSshPassVisible($("#link-password")?.type ==
   if (el) el.addEventListener("input", markSshDirty);
 });
 
-/* ---------------- 一键接入 / 一键配置（直接用顶部 SSH 配置） ---------------- */
-/* 「同步地址到机器人」并入「一键接入机器人」—— 原来的独立同步只改
-   VOICE_SERVER 并重启，接入本身用 install.sh 写入同一份地址，还顺带写令牌，
-   两条路合成一条，地址、令牌、SSH 信息一次落定。 */
-/* 弹窗只展示执行过程 —— 登录名和密码在上方统一填写并保存，这里不再要求输入。
-   两种模式：接入写地址与令牌、重装服务；配置新机器人还会补程序 / 表情资源 / 动作话题 / Linger。 */
+/* 一键接入 / 一键配置：复用顶部 SSH 配置 */
 let pairMode = "pair";
 
 function openPairProgress(mode) {
@@ -3185,7 +3110,8 @@ async function runPairFlow(mode) {
   });
 
   const lines = (res.steps || []).map((s) => {
-    const cls = s.ok ? "done" : "fail";
+    const waiting = res.ok && !res.connected && s.label === "校验连接";
+    const cls = waiting ? "running" : s.ok ? "done" : "fail";
     const detail = s.detail ? " · " + escapeHtml(s.detail) : "";
     return `<div class="step ${cls}">${escapeHtml(s.label)}${detail}</div>`;
   });
@@ -3195,20 +3121,15 @@ async function runPairFlow(mode) {
   steps.innerHTML = lines.join("");
 
   if (res.ok) {
-    /* 成功时不再提示「机器人已连上控制台，顶栏状态会变成在线。」——
-       「校验连接」那一步已经写明结果，这句只重复一遍；
-       没有补充信息时整块提示不显示，有补充信息才出现。 */
-    note.className = "pair-note ok";
-    let okText = "";
+    note.className = res.connected ? "pair-note ok" : "pair-note warn";
+    const details = [];
     if (provisioning) {
-      const bits = [];
-      if (res.serial) bits.push(`编号 ${res.serial}`);
-      if (res.gateway) bits.push("动作通道已配置");
-      if (bits.length) okText = bits.join(" · ");
+      if (res.serial) details.push(`编号 ${res.serial}`);
+      if (res.gateway) details.push("动作通道已配置");
     }
-    if (!res.connected) okText += "服务已重启，但日志里还没看到连接记录；几秒后看顶栏状态";
-    note.textContent = okText;
-    note.hidden = !okText;
+    if (!res.connected) details.push("服务已重启，正在等待机器人连接，请查看顶栏在线状态");
+    note.textContent = details.join(" · ");
+    note.hidden = details.length === 0;
     await refreshConfigFromServer();
     /* 接入 / 配置本身就真实登录过机器人，连接信息与上方一致，刷新一次即可 */
     sshDirty = false;
@@ -3248,10 +3169,6 @@ $("#login-btn").onclick = submitLogin;
 $("#login-paste").onclick = pasteToken;
 $("#login-clear").onclick = clearToken;
 $("#login-reveal").onclick = () => setTokenVisible($("#login-token").type === "password");
-/* 返回启动器要不要"顶掉当前页"。
-   启动器只监听本机回环：在本机打开控制台时，同标签页跳过去正好把控制台收掉，
-   桌面不会剩两个网页；从局域网 / 手机访问时，127.0.0.1 指的是对方自己的机器，
-   同标签页只会跳到一个打不开的地址，所以那种情况保持原来的新标签页。 */
 function launcherSameTab() {
   const host = location.hostname;
   return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
@@ -3281,7 +3198,7 @@ async function refreshState() {
   if (res && res.state) applyState(res.state);
 }
 
-/* ---------------- 本机播放 ---------------- */
+/* 本机播放 */
 let audioCtx = null;
 let playHead = 0;
 
@@ -3307,7 +3224,7 @@ function playPcm(data) {
   }
 }
 
-/* ---------------- 计时（底部语音条） ---------------- */
+/* 计时（底部语音条） */
 function refreshTimer() {
   const el = $("#vb-timer");
   if (!el) return;
@@ -3319,7 +3236,7 @@ function refreshTimer() {
   el.textContent = `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
 }
 
-/* ---------------- 配置二级菜单 ---------------- */
+/* 配置二级菜单 */
 /* 切页时重放一次入场：摘掉 .is-in → 强制重排 → 加回来，子元素按 order 错峰淡入 */
 function replayPane(pane) {
   if (!pane || pane.hidden) return;
@@ -3339,8 +3256,6 @@ function activateConfigTab(name) {
     pane.hidden = !on;
     if (on) replayPane(pane);
   });
-  /* 保存设置 / 测试连接 / API 查询 只服务「语音模型」这一页，
-     换到别的分页就收起来 —— 每个功能页只留自己的保存键。 */
   const pageActions = $("#page-actions");
   if (pageActions) pageActions.hidden = name !== "model";
   if (name === "link") {

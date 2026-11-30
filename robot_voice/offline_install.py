@@ -1,29 +1,8 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""机器人端离线依赖补装。
-
-为什么单独一个脚本：一键配置机器人时，控制台已经用 SFTP 把 `vendor/*.whl`
-传到机器人上了，剩下"怎么装"这一步必须**在机器人上、不联网**完成。
-放在 agent 旁边而不是拼成一行 shell，一是好读，二是出问题能在机器人上直接跑：
-
-    python3 ~/voice_link/offline_install.py \
-        --vendor ~/voice_link/vendor \
-        --requirements ~/voice_link/requirements.txt
-
-三条路径，逐级降级：
-  1. 已经装好且版本对得上 → 什么都不做；
-  2. `python3 -m pip install --no-index --find-links vendor --user`（首选，
-     装进 ~/.local，不动系统目录、不需要 root）；
-  3. pip 不可用 / 被 PEP 668 拦 / 没有网络源 → 直接把 wheel 当 zip 解到用户
-     site-packages（websockets 的 cp310 与 py3-none-any 两种 wheel 都是纯文件，
-     解压即可用）。
-
-退出码 0 表示最终 import 成功；1 表示失败（原因打在最后一行 RESULT= 后面）。
-"""
+"""安装控制台随机器人配对上传的离线依赖。"""
 from __future__ import annotations
 
 import argparse
-import importlib.metadata as metadata
 import json
 import os
 import platform
@@ -33,18 +12,19 @@ import sys
 import zipfile
 from pathlib import Path
 
-# 在**新进程**里验证：刚装好的用户 site-packages 目录如果是启动后才创建的，
-# 当前进程的 sys.path 里根本没有它，in-process import 一定失败（实测踩过：
-# pip 明明装成功了，脚本却报"装完仍不可用"）。
+VERIFY_TIMEOUT_SEC = 180
+PIP_TIMEOUT_SEC = 300
+
+# 用户 site-packages 可能在补装时才创建，必须用新解释器验证。
 VERIFY_CODE = (
     "import importlib, json\n"
     "import importlib.metadata as md\n"
     "out = {}\n"
     "for name in %r:\n"
     "    try:\n"
-    "        md.version(name)\n"
+    "        version = md.version(name)\n"
     "        importlib.import_module(name.replace('-', '_'))\n"
-    "        out[name] = md.version(name)\n"
+    "        out[name] = version\n"
     "    except Exception as exc:\n"
     "        out[name] = 'ERR:' + type(exc).__name__\n"
     "print(json.dumps(out))\n"
@@ -52,11 +32,10 @@ VERIFY_CODE = (
 
 
 def verify(pins: list[tuple[str, str]]) -> list[str]:
-    """在新进程里逐个 import，返回不合格的条目（空列表=全好）。"""
     names = [n for n, _ in pins]
     try:
         proc = subprocess.run([sys.executable, "-c", VERIFY_CODE % (names,)],
-                              capture_output=True, text=True, timeout=180)
+                              capture_output=True, text=True, timeout=VERIFY_TIMEOUT_SEC)
     except (OSError, subprocess.SubprocessError) as exc:
         return [f"验证进程起不来：{exc}"]
     lines = [line for line in (proc.stdout or "").strip().splitlines() if line.strip()]
@@ -72,7 +51,7 @@ def verify(pins: list[tuple[str, str]]) -> list[str]:
     return bad
 
 
-def norm(name: str) -> str:
+def normalized_package_name(name: str) -> str:
     return name.strip().lower().replace("_", "-")
 
 
@@ -89,15 +68,7 @@ def parse_pins(path: Path) -> list[tuple[str, str]]:
     return pins
 
 
-def installed_version(name: str) -> str:
-    try:
-        return metadata.version(name)
-    except Exception:  # noqa: BLE001
-        return ""
-
-
 def compatible(wheel: Path) -> bool:
-    """这个 wheel 能不能装到当前解释器上（只判断最常见的几种命名）。"""
     name = wheel.name
     if "py3-none-any" in name or "py2.py3-none-any" in name:
         return True
@@ -111,21 +82,22 @@ def compatible(wheel: Path) -> bool:
         return False
     if not any(a in name for a in arch):
         return False
-    if "manylinux" in name or "linux" in name or "any" in name:
-        return True
-    return False
+    return "linux" in name or "any" in name
 
 
 def pick_wheels(vendor: Path, pins: list[tuple[str, str]]) -> tuple[list[Path], list[str]]:
     chosen: list[Path] = []
     missing: list[str] = []
     for name, version in pins:
-        candidates = [p for p in sorted(vendor.glob("*.whl"))
-                      if norm(p.name.split("-")[0]) == norm(name) and version in p.name]
-        usable = [p for p in candidates if compatible(p)]
+        package = normalized_package_name(name)
+        usable = [
+            wheel for wheel in sorted(vendor.glob("*.whl"))
+            if normalized_package_name(wheel.name.split("-", 1)[0]) == package
+            and version in wheel.name and compatible(wheel)
+        ]
         if usable:
             # py3-none-any 更稳（不受 glibc 版本影响），优先用它
-            usable.sort(key=lambda p: 0 if "py3-none-any" in p.name else 1)
+            usable.sort(key=lambda p: "py3-none-any" not in p.name)
             chosen.append(usable[0])
         else:
             missing.append(f"{name}=={version}")
@@ -137,7 +109,7 @@ def user_site() -> Path:
         target = site.getusersitepackages()
         if isinstance(target, str) and target:
             return Path(target)
-    except Exception:  # noqa: BLE001
+    except (OSError, ValueError, AttributeError):
         pass
     return Path.home() / ".local" / "lib" / f"python{sys.version_info[0]}.{sys.version_info[1]}" / "site-packages"
 
@@ -149,7 +121,8 @@ def try_pip(wheels: list[Path], pins: list[tuple[str, str]]) -> tuple[bool, str]
     cmd += [f"{n}=={v}" for n, v in pins]
     for extra in ([], ["--break-system-packages"]):
         try:
-            proc = subprocess.run(cmd + extra, capture_output=True, text=True, timeout=300)
+            proc = subprocess.run(cmd + extra, capture_output=True, text=True,
+                                  timeout=PIP_TIMEOUT_SEC)
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"pip 跑不起来：{exc}"
         if proc.returncode == 0:
@@ -209,7 +182,6 @@ def main() -> int:
         ok, why = try_unzip(wheels)
         print(f"解压：{why}")
 
-    # 最终以"新进程能不能 import、版本对不对"为准
     bad = verify(pins)
     if bad:
         print(f"RESULT=fail 装完仍不可用：{'、'.join(bad)}")

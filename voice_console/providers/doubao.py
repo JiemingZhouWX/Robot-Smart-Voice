@@ -1,18 +1,4 @@
-"""豆包 · 端到端实时语音 3.0（Seeduplex）。
-
-协议要点：
-  * 地址 wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue
-  * 鉴权头 X-Api-Key
-  * 建会话用 session.create，模型号固定 1.2.6.1
-  * 输入 16 kHz PCM，输出 24 kHz pcm_s16le
-  * 下行事件名与 OpenAI Realtime 不同：response.output_audio.delta / response.output_text.delta
-  * 依赖上行音频保活：麦克风静音时必须发 input_audio_mute.commit
-  * 唱歌能力：session.create 顶层 extension.dialog.extra.enable_music，
-    开启后模型被要求唱歌时会真的带旋律唱（官方协议：专有能力统一走 extension 透传，
-    结构与官方 python3.7_duplex_demo 一致）。官方提示唱歌效果最好的音色是
-    Vivi 2.0 / 小何 2.0 / 云舟 2.0 / 小天 2.0（见火山引擎「音色列表」文档），
-    其他音色也会唱，效果以实测为准。
-"""
+"""豆包双工实时语音协议。"""
 
 from __future__ import annotations
 
@@ -46,10 +32,8 @@ class DoubaoSession(VoiceSession):
                 "instructions": self.cfg.get("instructions", ""),
                 "audio": {
                     "input": {"format": {"type": "pcm", "rate": 16000}},
-                    # ⚠️ 注意：voice / speed / loudness 属于 audio.output，
-                    # 不是 session 顶层。放在顶层服务端会静默忽略，永远用官方
-                    # 默认音色——表现就是"界面上换了音色、存也存住了，说话还是
-                    # 原来那个声音"。官方 session.create 示例即此结构。
+                    # voice / speed / loudness 属于 audio.output。放 session 顶层
+                    # 服务端会静默忽略，表现是"换了音色、存也存住了，声音没变"。
                     "output": {
                         "format": {"type": "pcm_s16le", "rate": 24000},
                         "voice": self.cfg.get("voice") or "zh_female_vv_uranus_bigtts",
@@ -59,9 +43,7 @@ class DoubaoSession(VoiceSession):
                 },
             },
         }
-        # 唱歌能力：enable_music 走顶层 extension（官方专有能力透传通道），
-        # 开启后模型从曲库检索唱歌数据辅助演唱。默认开启，models.doubao.enable_music
-        # 可关（false = 只说话不唱歌）。
+        # enable_music 走顶层 extension，专有能力都从这里透传
         event["extension"] = {
             "asr": {},
             "tts": {},
@@ -79,14 +61,13 @@ class DoubaoSession(VoiceSession):
         if etype in ("session.created", "session.updated"):
             self._ready.set()
             if etype == "session.created":
-                # 豆包 echo 里不一定带 model/voice，缺省用已知值兜底
                 payload = event.get("session") or {}
                 self.declared_rate = self._declared_rate(payload)
                 await self.emit({
                     "type": "session_info",
+                    # 回执里不一定带 model/voice，缺省用已知值兜底
                     "model": str(payload.get("model") or self.MODEL_ID),
                     "voice": str(payload.get("voice") or self.cfg.get("voice") or ""),
-                    # 把回执里声明的输出采样率一并上报，由 app 校验
                     "rate": self.declared_rate,
                 })
             return
@@ -106,7 +87,7 @@ class DoubaoSession(VoiceSession):
             return
 
         if etype == "response.output_audio.done":
-            # status_code=20000002 表示模型识别到用户退出意图
+            # 20000002 = 模型识别到用户想结束
             if str(event.get("status_code", "")) == "20000002":
                 await self.emit({"type": "user_exit"})
             await self.emit({"type": "assistant_speaking", "speaking": False})
@@ -118,7 +99,7 @@ class DoubaoSession(VoiceSession):
                 await self.emit({"type": "assistant_text", "text": text, "mode": "append"})
             return
 
-        if etype in ("conversation.item.input_audio_transcription.started",):
+        if etype == "conversation.item.input_audio_transcription.started":
             await self.emit({"type": "speech_started"})
             return
 
@@ -129,7 +110,7 @@ class DoubaoSession(VoiceSession):
             return
 
         if etype == "conversation.item.input_audio_transcription.completed":
-            # 豆包的最终转写字段叫 text（不是 transcript），两者都兼容
+            # 豆包的最终转写字段叫 text，部分回执用 transcript，两个都认
             await self.emit({
                 "type": "user_text",
                 "text": event.get("text") or event.get("transcript") or "",
@@ -157,34 +138,9 @@ class DoubaoSession(VoiceSession):
             })
             return
 
-    async def mute(self) -> None:
-        """麦克风静音时告知服务端，避免上行超时。
-
-        说明：当前**未启用** —— 静音是用"发静音帧"实现的（上行仍按
-        20 ms 节奏送数据），这条 input_audio_mute.commit 是豆包官方的保活手段，
-        留着是给"完全停发上行"的方案备用。启用前需要实测它是否会截断当前轮。
-        """
-        try:
-            await self._send({"type": "input_audio_mute.commit"})
-        except Exception:  # noqa: BLE001
-            pass
-
-    async def unmute(self) -> None:
-        """解除静音（当前未启用，见 mute() 的说明）。"""
-        try:
-            await self._send({"type": "input_audio_unmute.commit"})
-        except Exception:  # noqa: BLE001
-            pass
 
     async def speak_text(self, text: str) -> None:
-        """直接指定文本让模型说出来（官方 speech_text_buffer 通道）。
-
-        这是官方协议里"流式打招呼，或不需要模型闲聊结果、希望直接指定文本
-        合成音频"的专用事件（与官方 duplex demo 的 send_greeting 同构）：
-        纯 TTS 输出，不触发模型回复、不进对话轮。点歌/音乐播报用它替代
-        机器人离线 TTS（/tts/say 的订阅方在 bxi-voice 里，被停后 say 无声），
-        音色就是小纤当前的云端音色，走模型正常下行通路。
-        """
+        """通过当前音色直接播报，不创建对话轮次。"""
         clean = " ".join(str(text or "").split())[:200]
         if not clean:
             return

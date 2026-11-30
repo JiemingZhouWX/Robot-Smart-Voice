@@ -1,15 +1,3 @@
-// 实时语音控制台 · 启动器
-// 令牌页那行灰色说明去掉句尾句号，与控制台「灰色描述不带句号」统一。
-// 两级菜单：01 服务启停（一级）→ 02 访问令牌（二级，可回服务页）。
-// 只做五件事：拉起服务、跟进状态、展示令牌、把令牌复制走、一步进控制台。
-// 正常输出一律不显示；只有启动器判定为「错误」的行才会渲染到错误区。
-// 入场动效由 .is-in 触发（切页重放），弹窗进出都走 .is-open / .is-closing。
-// 状态接口不再带明文令牌，点一下才请求 /api/token/reveal，10 秒后自动隐藏。
-// 启动请求在途时忽略轮询回来的 idle，按钮不再闪回「启动」。
-// 页脚版本号跟控制台走（后端给）；「打开控制台」先看这台浏览器登录过没。
-// 没登录时只停在令牌页，不再自动续跳登录页；令牌页撤掉页脚、返回键下移。
-// 退出提示接住隧道与链路加密的结果；确认框在公网模式下先说明会收隧道。
-
 const $ = (sel, root = document) => root.querySelector(sel);
 
 const el = {
@@ -43,6 +31,7 @@ const el = {
   btnQuit: $("#btn-quit"),
   plateExit: $("#plate-exit"),
   quitMask: $("#quit-mask"),
+  quitTitle: $("#quit-title"),
   quitX: $("#quit-x"),
   quitList: $("#quit-list"),
   quitAsk: $("#quit-ask"),
@@ -59,20 +48,15 @@ const state = {
   token: "",           // 已揭示的明文，只活在内存里，到时清空
   tokenSet: false,     // 服务端只回「有没有」；要值必须点一下
   tokenTimer: null,
-  /* 这台浏览器在控制台有没有有效会话（后端转 Cookie 问来的）。
-     false 时「打开控制台」先落到令牌页，停在那儿等用户自己复制。 */
   consoleAuthed: false,
   consoleUrl: "http://127.0.0.1:8770/",
   ours: false,
-  tls: {},             // 链路加密访问是否开着：退出提示要据此说明收了哪些后台服务
-  linkMode: "",        // 连接方式（lan / public / 空=自动），退出提示据此说明隧道
+  tls: {},
+  linkMode: "lan",
   stopping: false,
-  /* 点下「启动」到 /api/launch 回话之间，后端可能还没落 starting。
-     这段时间里轮询读到的 idle 不能当真，否则按钮会闪回「启动」再跳回「启动中」。 */
+  // 启动请求在途时忽略上一轮轮询返回的待机状态。
   pendingStart: false,
   timer: null,
-  // 控制台登录页的「去启动器查看访问令牌」带 ?view=token 过来，
-  // 服务就绪后直接落到令牌页，省掉「先点查看访问令牌」这一步。
   wantToken: new URLSearchParams(location.search).get("view") === "token",
 };
 
@@ -81,11 +65,20 @@ const PHASE_TEXT = {
   starting: "启动中",
   running: "运行中",
   failed: "启动失败",
+  exited: "已退出",
 };
+
+const SERVICE_BUTTON_TEXT = {
+  idle: "启动", starting: "启动中", running: "停止并退出", failed: "重试", exited: "已退出",
+};
+
+const TOKEN_VISIBLE_MS = 10000;
+const STATUS_POLL_STARTING_MS = 700;
+const STATUS_POLL_IDLE_MS = 4000;
+const STATUS_POLL_RETRY_MS = 2000;
 
 const STEP_ORDER = ["spawn", "ready", "token"];
 
-// ---------------------------------------------------------------- 网络
 async function api(path, method = "GET", payload = null) {
   const res = await fetch(path, {
     method,
@@ -100,14 +93,8 @@ async function api(path, method = "GET", payload = null) {
   return res.json();
 }
 
-// ---------------------------------------------------------------- 动效
-// 面板重新显示时重放入场：先摘掉 .is-in，强制一次重排，再加回来。
-// 不依赖 innerHTML 重建，元素上的焦点与事件都保留。
 function replay(panel) {
-  if (!panel || panel.hidden) return;
-  panel.classList.remove("is-in");
-  void panel.offsetWidth;
-  panel.classList.add("is-in");
+  if (panel && !panel.hidden) bump(panel, "is-in");
 }
 
 function bump(node, className = "bump") {
@@ -117,7 +104,6 @@ function bump(node, className = "bump") {
   node.classList.add(className);
 }
 
-// ---------------------------------------------------------------- 层级
 function setView(view) {
   state.view = view;
   document.body.dataset.view = view;
@@ -131,7 +117,6 @@ function setView(view) {
   if (view !== "token") hideToken();
 }
 
-// ---------------------------------------------------------------- 渲染
 function renderPhase() {
   const phase = state.phase;
   const busyStop = state.stopping;
@@ -155,25 +140,15 @@ function renderPhase() {
     bump(statusRow);
   }
 
-  el.label.textContent = busyStop
-    ? "停止中"
-    : phase === "starting"
-      ? "启动中"
-      : phase === "running"
-        ? "停止并退出"
-        : phase === "failed"
-          ? "重试"
-          : "启动";
-
-  // 只有启动器自己拉起的服务才允许在这里停
+  el.label.textContent = busyStop ? "停止中" : SERVICE_BUTTON_TEXT[phase] || "启动";
   el.launch.disabled =
-    phase === "starting" || busyStop || (phase === "running" && !state.ours);
+    phase === "starting" || phase === "exited" || busyStop || (phase === "running" && !state.ours);
 
   el.runningActions.hidden = phase !== "running";
   el.btnToken.disabled = !state.tokenSet;
   // 运行中且是本启动器拉起的：圆形按钮已经把「停服务 + 退启动器」一次做完，
   // 右下角再放一个退出入口就成了重复的第二个停止键，藏起来。
-  el.plateExit.hidden = phase === "running" && state.ours;
+  el.plateExit.hidden = phase === "exited" || (phase === "running" && state.ours);
 
   // 辅助说明只在有信息量的时候出现，待机和失败都由按钮本身体现
   let hint = "";
@@ -247,7 +222,7 @@ function hideToken() {
   renderToken();
 }
 
-async function revealToken(ttl = 10000) {
+async function revealToken(ttl = TOKEN_VISIBLE_MS) {
   if (!state.tokenSet) return false;
   if (state.token) return true;          // 还在显示期，不重复发请求
   let res;
@@ -270,13 +245,11 @@ async function revealToken(ttl = 10000) {
   return true;
 }
 
-function apply(snapshot) {
-  if (!snapshot) return;
+function renderLauncherSnapshot(snapshot) {
+  if (!snapshot || state.stopping || state.phase === "exited") return;
   const phase = snapshot.phase || "idle";
 
-  /* 启动请求在途时，轮询回来的 idle 一律不认 —— 后端置位和页面轮询
-     是两条线，中间那几百毫秒里读到 idle 会闪一下「待机」。等 POST 自己回话
-     （那里带的才是权威状态），或者后端置位后再照常刷新。 */
+  // 启动 POST 尚未返回时，旧的轮询响应可能仍是 idle。
   if (state.pendingStart && phase === "idle") return;
 
   if (snapshot.console && snapshot.console.url) state.consoleUrl = snapshot.console.url;
@@ -291,14 +264,13 @@ function apply(snapshot) {
   if (!state.tokenSet && (hadToken || state.token)) hideToken();
   state.ours = Boolean(snapshot.ours);
   state.tls = snapshot.tls || {};
-  state.linkMode = String(snapshot.link_mode || "");
-  // 停止请求进行中时，轮询仍会返回 running，别把「停止中」状态冲掉
-  if (state.stopping && phase !== "running") state.stopping = false;
+  state.linkMode = String(snapshot.link_mode || "lan");
 
   renderPhase();
   renderToken();
   setSteps(snapshot.steps, phase);
-  renderErrors(phase === "failed" ? snapshot.errors : []);
+  const tlsUnavailable = phase === "running" && state.tls.enabled && !state.tls.caddy;
+  renderErrors(phase === "failed" || tlsUnavailable ? snapshot.errors : []);
 
   // 服务已经不在运行，二级菜单没有意义了，回到一级
   if (phase !== "running" && state.view === "token") setView("start");
@@ -314,7 +286,6 @@ function apply(snapshot) {
   }
 }
 
-// ---------------------------------------------------------------- 轮询
 function stopPolling() {
   if (state.timer) {
     clearTimeout(state.timer);
@@ -322,39 +293,40 @@ function stopPolling() {
   }
 }
 
-function schedule(delay) {
+function scheduleStatusPoll(delay) {
   stopPolling();
-  state.timer = setTimeout(tick, delay);
+  if (!state.stopping && state.phase !== "exited") {
+    state.timer = setTimeout(pollLauncherStatus, delay);
+  }
 }
 
-async function tick() {
+async function pollLauncherStatus() {
   let snapshot;
   try {
     const res = await api("/api/status");
     snapshot = res.state;
   } catch (err) {
-    schedule(2000);
+    scheduleStatusPoll(STATUS_POLL_RETRY_MS);
     return;
   }
-  apply(snapshot);
-  schedule(state.phase === "starting" ? 700 : 4000);
+  renderLauncherSnapshot(snapshot);
+  scheduleStatusPoll(state.phase === "starting" ? STATUS_POLL_STARTING_MS : STATUS_POLL_IDLE_MS);
 }
 
-// ---------------------------------------------------------------- 动作
-async function start() {
-  if (state.phase === "starting") return;
-  state.stopping = false;
+async function startConsole() {
+  if (state.phase === "starting" || state.stopping || state.phase === "exited") return;
   state.pendingStart = true;
   el.notice.hidden = true;
   el.errbox.hidden = true;
   state.phase = "starting";
   renderPhase();
   setSteps({ spawn: false, ready: false, token: false }, "starting");
-  schedule(600);
+  scheduleStatusPoll(600);
   try {
     const res = await api("/api/launch", "POST");
-    if (res && res.state) apply(res.state);
+    if (res && res.state) renderLauncherSnapshot(res.state);
   } catch (err) {
+    if (state.stopping || state.phase === "exited") return;
     state.phase = "failed";
     renderPhase();
     renderErrors(["无法连接到启动器，请重新双击「打开控制台.bat」打开。"]);
@@ -363,56 +335,18 @@ async function start() {
   }
 }
 
-async function stopService() {
+function stopService() {
   if (state.stopping || state.phase !== "running" || !state.ours) return;
-  state.stopping = true;
-  el.notice.hidden = true;
-  renderPhase();
-  let quitting = false;
-  try {
-    // quit=true：停完服务顺手把启动器也关掉，一步全清
-    const res = await api("/api/stop", "POST", { quit: true });
-    if (res && res.ok) {
-      el.errbox.hidden = true;
-      if (res.quitting) {
-        quitting = true;
-        stopPolling();
-        showQuitDone(quitDoneLines(true, res.tunnel));
-        return;
-      }
-      if (res.state) {
-        apply(res.state);
-      } else {
-        state.phase = "idle";
-        state.tokenSet = false;
-        hideToken();
-        state.ours = false;
-        renderPhase();
-        setSteps({ spawn: false, ready: false, token: false }, "idle");
-      }
-    } else {
-      el.notice.textContent = (res && res.error) || "停止失败";
-      el.notice.hidden = false;
-    }
-  } catch (err) {
-    el.notice.textContent = "启动器无法连接，服务状态未知";
-    el.notice.hidden = false;
-  } finally {
-    state.stopping = false;
-    renderPhase();
-    if (!quitting) schedule(1200);
-  }
+  quitFromStop = true;
+  quitForce = false;
+  doQuit();
 }
 
 function openConsole() {
   window.location.href = state.consoleUrl || "http://127.0.0.1:8770/";
 }
 
-/* 进控制台先看这台浏览器登录过没。
-   登录过 → 一步进控制台，和以前一样。
-   没登录 → 只落到「访问令牌」页停住（令牌默认还是圆点，点一下才显示），
-            复制完由用户自己点「打开控制台」，不自动跳走。
-   不再做 1.2 秒续跳：页面一闪而过像故障。 */
+// 未登录的浏览器先停在令牌页，复制后再进入控制台。
 function enterConsole() {
   if (state.consoleAuthed) {
     openConsole();
@@ -461,10 +395,8 @@ async function copyToken() {
   return ok;
 }
 
-// ---------------------------------------------------------------- 退出启动器
-// 一步全清：先停服务，再让 launcher.py 结束自己（os._exit）。
-// 服务不是本启动器拉起时后端会回 blocked，这里再确认一次，避免留下收不掉的进程。
 let quitForce = false;
+let quitFromStop = false;
 let closeTimer = null;
 
 function quitLines() {
@@ -472,7 +404,6 @@ function quitLines() {
   const busy = state.phase === "starting" || state.stopping;
   if (running && state.ours) {
     const lines = ["会先停止运行中的控制台服务，机器人与控制台的连接会断开"];
-    /* 公网模式下退出会顺带收掉跨网隧道，确认框里先说清楚 */
     if (state.linkMode === "public") lines.push("当前是公网模式：会先关闭跨网隧道再停止服务");
     return lines;
   }
@@ -482,23 +413,14 @@ function quitLines() {
   if (busy) {
     return ["控制台正在启动，会先停止再退出"];
   }
-  /* 待机时只说一件事 —— 现在没有服务在跑。
-     原来还跟着"这个页面会断开""下次双击 .bat 重新打开"两句，
-     都是用户点「退出」之后自然会看到的结果，写在确认框里只会让人多读两行。 */
   return ["当前没有运行中的控制台服务"];
 }
 
-/* 退出结果只报「关了哪些服务」，不写端口号。
-   链路加密访问（Caddy）也归启动器管：stop() 里会一并收掉，
-   所以开着 TLS 时补一句，别让人以为后台还有东西在跑。
-   公网模式下退出会先收跨网隧道 —— 收了就说一声，
-   没收上来给明确原因（隧道进程仍会随服务停止一并退出）。 */
 function quitDoneLines(stopped, tunnel) {
   const lines = [];
   const tls = state.tls || {};
   if (stopped) lines.push("控制台服务已停止");
-  /* 控制台没起、但加密转发还挂着时，quit_launcher 也会把它收掉 */
-  if (tls.enabled && (stopped || tls.caddy)) lines.push("链路加密访问已同步停止");
+  if (tls.enabled && (stopped || tls.caddy)) lines.push("仅关闭由本启动器启动的链路加密服务");
   const t = tunnel || {};
   if (t.attempted && t.ok && t.was_running) lines.push("跨网隧道已同步关闭");
   else if (t.attempted && !t.ok) {
@@ -508,11 +430,25 @@ function quitDoneLines(stopped, tunnel) {
   return lines;
 }
 
-function openQuit() {
+function showQuitMessage(title, lines) {
   clearTimeout(closeTimer);
+  el.quitTitle.textContent = title;
+  el.quitList.replaceChildren(...lines.map((line) => {
+    const item = document.createElement("li");
+    item.textContent = line;
+    return item;
+  }));
+  el.quitMask.hidden = false;
+  el.quitMask.classList.remove("is-closing");
+  el.quitMask.classList.add("is-open");
+  $(".page").inert = true;
+}
+
+function openQuit() {
+  if (state.stopping || state.phase === "exited") return;
+  quitFromStop = false;
   quitForce = false;
-  $("#quit-title").textContent = "退出启动器";
-  el.quitList.innerHTML = quitLines().map((line) => `<li>${line}</li>`).join("");
+  showQuitMessage("退出启动器", quitLines());
   el.quitAsk.hidden = false;
   el.quitErr.hidden = true;
   el.quitActions.hidden = false;
@@ -520,79 +456,80 @@ function openQuit() {
   el.quitX.hidden = false;
   el.quitGo.disabled = false;
   el.quitGo.textContent = "退出";
-
-  el.quitMask.hidden = false;
-  el.quitMask.classList.remove("is-closing", "is-open");
-  void el.quitMask.offsetWidth;
-  el.quitMask.classList.add("is-open");
-  setTimeout(() => el.quitGo.focus(), 90);
+  el.quitGo.focus();
 }
 
 function closeQuit() {
-  if (el.quitMask.hidden) return;
-  // 已经退出去了：这层结果页是唯一还能说明发生什么的地方，不接受关闭
-  if (!el.quitDone.hidden) return;
+  if (el.quitMask.hidden || state.stopping || state.phase === "exited") return;
   el.quitMask.classList.remove("is-open");
   el.quitMask.classList.add("is-closing");
   clearTimeout(closeTimer);
   closeTimer = setTimeout(() => {
     el.quitMask.hidden = true;
     el.quitMask.classList.remove("is-closing");
-    el.btnQuit.focus();
+    $(".page").inert = false;
+    (quitFromStop ? el.launch : el.btnQuit).focus();
   }, 170);
 }
 
-/* 退出成功后的定格状态：不再有按钮，只留结果和一句「可以关标签页了」 */
-function showQuitDone(lines, title = "启动器已退出") {
-  clearTimeout(closeTimer);
-  $("#quit-title").textContent = title;
-  el.quitList.innerHTML = lines.map((line) => `<li>${line}</li>`).join("");
-  el.quitAsk.hidden = true;
-  el.quitErr.hidden = true;
-  el.quitActions.hidden = true;
+function showQuitDone(lines) {
+  state.phase = "exited";
+  state.stopping = false;
+  state.ours = false;
+  state.tokenSet = false;
+  setView("start");
+  renderPhase();
+  setSteps({}, "exited");
+  showQuitMessage("启动器已退出", lines);
   el.quitDone.hidden = false;
-  el.quitX.hidden = true;
-
-  el.quitMask.hidden = false;
-  el.quitMask.classList.remove("is-closing");
-  void el.quitMask.offsetWidth;
-  el.quitMask.classList.add("is-open");
+  el.quitTitle.focus();
 }
 
 async function doQuit() {
-  el.quitGo.disabled = true;
-  el.quitGo.textContent = "正在退出…";
-  stopPolling();   // 启动器马上就没，别让轮询把界面又刷新回来
+  if (state.stopping || state.phase === "exited") return;
+  state.stopping = true;
+  stopPolling();
+  el.notice.hidden = true;
+  el.errbox.hidden = true;
+  renderPhase();
+  showQuitMessage(quitFromStop ? "正在停止并退出…" : "正在退出…", []);
+  el.quitAsk.hidden = true;
+  el.quitErr.hidden = true;
+  el.quitActions.hidden = true;
+  el.quitDone.hidden = true;
+  el.quitX.hidden = true;
+  el.quitTitle.focus();
 
-  let res;
+  let result;
   try {
-    res = await api("/api/quit", "POST", { force: quitForce });
-  } catch (err) {
-    // 请求没回来说明进程已经退了——这正是目标状态
-    res = { ok: true, stopped: false, offline: true };
+    result = quitFromStop
+      ? await api("/api/stop", "POST", { quit: true })
+      : await api("/api/quit", "POST", { force: quitForce });
+  } catch {
+    result = { error: "未收到启动器的退出回执，暂时无法确认服务状态。" };
   }
-
-  if (res && res.ok) {
-    showQuitDone(quitDoneLines(Boolean(res.stopped), res.tunnel));
+  if (result?.ok && (!quitFromStop || result.quitting)) {
+    showQuitDone(quitDoneLines(quitFromStop || Boolean(result.stopped), result.tunnel));
     return;
   }
 
-  if (res && res.blocked) {
-    quitForce = true;
-    el.quitErr.textContent = `${res.error}。仍要退出吗？`;
-    el.quitErr.hidden = false;
-    el.quitGo.disabled = false;
-    el.quitGo.textContent = "仍要退出";
-    return;
-  }
-
-  el.quitErr.textContent = (res && res.error) || "退出失败，请重试";
+  state.stopping = false;
+  renderLauncherSnapshot(result?.state);
+  renderPhase();
+  quitForce = Boolean(result?.blocked);
+  showQuitMessage(quitForce ? "仅退出启动器？" : "未能确认退出", []);
+  el.quitErr.textContent = quitForce
+    ? result.error
+    : result?.error || "启动器没有确认退出，请重试。";
   el.quitErr.hidden = false;
+  el.quitActions.hidden = false;
+  el.quitX.hidden = false;
   el.quitGo.disabled = false;
-  el.quitGo.textContent = "退出";
+  el.quitGo.textContent = quitForce ? "仍要退出" : "重试";
+  el.quitGo.focus();
+  scheduleStatusPoll(STATUS_POLL_RETRY_MS);
 }
 
-// ---------------------------------------------------------------- 绑定
 el.launch.addEventListener("click", () => {
   if (state.phase === "starting" || state.stopping) return;
   if (state.phase === "running") {
@@ -605,7 +542,7 @@ el.launch.addEventListener("click", () => {
     state.phase = "idle";
     renderPhase();
   }
-  start();
+  startConsole();
 });
 
 el.retry.addEventListener("click", () => {
@@ -613,7 +550,7 @@ el.retry.addEventListener("click", () => {
   el.notice.hidden = true;
   state.phase = "idle";
   renderPhase();
-  start();
+  startConsole();
 });
 
 el.btnToken.addEventListener("click", () => setView("token"));
@@ -648,6 +585,5 @@ document.addEventListener("keydown", (e) => {
   if (state.view === "token") setView("start");
 });
 
-// 首屏：入场编排先跑，再问一次状态。已在运行就直接把一级菜单显示成「停止 + 查看令牌」。
 replay(el.plateStart);
-tick();
+pollLauncherStatus();
