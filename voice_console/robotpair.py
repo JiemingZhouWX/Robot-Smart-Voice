@@ -1,17 +1,4 @@
-"""一键接入：控制台通过 SSH 把令牌写到机器人并重装语音服务。
-
-设计边界（很重要，别越界）：
-* **只执行本文件里的固定命令**，接口层不接受任何用户提供的命令字符串——
-  否则这个接口就成了「用控制台当跳板执行任意命令」的放大器。
-* 目标主机来自**登录名（user@host）**，不要求先单独配 robot.host；
-  但主机必须过 `validate_host` 体检（不允许路径、端口、协议片段），
-  且只用作 paramiko 的连接参数，永远不会被拼进 shell。
-* 首次接入记下主机指纹，之后指纹变了直接拒绝——握手阶段就断，密码不会发出去，
-  命令一条都不会执行。
-
-远端要的东西：SSH 可登录、`~/voice_link/install.sh` 已存在（第一次接入前要先把
-robot_voice 上传到机器人 `~/voice_link/`，install.sh 必须在里面）。
-"""
+"""通过固定的 SSH 运维命令接入 ELF3 并同步连接配置。"""
 
 from __future__ import annotations
 
@@ -22,22 +9,27 @@ import ipaddress
 import posixpath
 import re
 import shlex
+import ssl
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from uuid import uuid4
 
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
-# 机器人地址：IPv4 / 主机名 / mDNS 名（elf3-119.local）。不允许路径、端口、协议片段。
+# 机器人地址：IPv4 / 主机名 / mDNS 名。不允许路径、端口、协议片段。
 HOST_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?$")
 LINK_DIR = "voice_link"
-INSTALL_REL = "voice_link/install.sh"
+INSTALL_REL = f"{LINK_DIR}/install.sh"
+USER_BUS = "export XDG_RUNTIME_DIR=/run/user/$(id -u); "
+VOICE_ACTIVE = USER_BUS + "systemctl --user is-active voice-agent"
+VOICE_JOURNAL = (
+    USER_BUS + 'invocation=$(systemctl --user show voice-agent -p InvocationID --value) && '
+    'test -n "$invocation" && journalctl --user "_SYSTEMD_INVOCATION_ID=$invocation" '
+    '--no-pager -n 40'
+)
 
 
 def validate_host(host: str) -> str:
-    """机器人地址体检，返回错误文案（空串表示通过）。
-
-    这个值决定 lan_ip() 用哪块网卡判断、一键接入 SSH 登哪台机器，
-    改它必须走受控入口（/api/config 里先过这里）。
-    """
+    """只接受可交给 SSH 客户端的主机名或 IPv4 地址。"""
     value = str(host or "").strip()
     if not value:
         return "机器人地址不能为空"
@@ -50,40 +42,28 @@ def validate_host(host: str) -> str:
 LOGIN_RE = re.compile(r"^([A-Za-z0-9._-]+)@([a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?)$")
 
 
-def parse_login(login: str, default_user: str = "bxi") -> tuple[str, str, str]:
-    """把「登录名」拆成 (user, host, 错误文案)。
-
-    界面只让用户填登录名和密码（例如 bxi@elf3-82.local），
-    主机地址跟着登录名走，不再单独配。规则：
-    * 有 @：必须整体匹配 LOGIN_RE，主机段再过一遍 validate_host；
-    * 无 @：整串当主机名，用户名沿用 default_user（已存的 ssh_user）。
-    """
+def parse_login(login: str) -> tuple[str, str, str]:
     value = str(login or "").strip()
     if not value:
         return "", "", "登录名不能为空"
-    if "@" in value:
-        matched = LOGIN_RE.match(value)
-        if not matched:
-            return "", "", "登录名格式：用户名@机器人地址（例如 bxi@elf3-82.local）"
-        user = matched.group(1).lower()
-        host = matched.group(2)
-        problem = validate_host(host)
-        if problem:
-            return "", "", problem
-        if not USER_RE.match(user):
-            return "", "", "用户名只能是小写字母、数字、下划线、连字符"
-        return user, host, ""
-    problem = validate_host(value)
+    matched = LOGIN_RE.fullmatch(value)
+    if not matched:
+        return "", "", "登录名格式：用户名@机器人地址"
+    user, host = matched.groups()
+    user = user.lower()
+    problem = validate_host(host)
     if problem:
         return "", "", problem
-    return str(default_user or "bxi").strip(), value, ""
+    if not USER_RE.fullmatch(user):
+        return "", "", "用户名只能是小写字母、数字、下划线、连字符"
+    return user, host, ""
 
 
 def available() -> bool:
     """paramiko 在不在。缺了不崩，接口会把这句原样带给用户。"""
     try:
         import paramiko  # noqa: F401
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
     return True
 
@@ -101,10 +81,7 @@ class FingerprintMismatch(Exception):
 
 
 class _PinPolicy:
-    """首次接受并记下指纹；配置里有指纹时必须一致。
-
-    这个方法在**认证之前**被调用，所以指纹不符时密码还没发出去。
-    """
+    """连接指纹必须在发送 SSH 密码前核对。"""
 
     def __init__(self, expected: str = "") -> None:
         self.expected = expected
@@ -119,11 +96,7 @@ class _PinPolicy:
 
 def _run(client: Any, command: str, timeout: float = 20.0,
          stdin_text: str = "") -> tuple[int, str, str]:
-    """跑一条远端命令，返回 (退出码, stdout, stderr)。
-
-    stdin_text：写进远端 stdin 再关掉写端。install.sh 的 --sudo-stdin
-    靠它拿 sudo 密码 —— 走 stdin 而不是参数，远端 `ps` 里看不到密码。
-    """
+    """通过标准输入提供 sudo 密码，避免密码进入远端进程参数。"""
     stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
     if stdin_text:
         try:
@@ -154,10 +127,7 @@ def pair(
     timeout: float = 30.0,
     lan_ip: str = "",
 ) -> dict[str, Any]:
-    """执行一次接入，返回逐步骤结果。
-
-    任何一步失败都立刻返回，`steps` 里能看出卡在哪。
-    """
+    """每个已执行的接入步骤都会写入返回结果。"""
     steps: list[dict[str, Any]] = []
     result: dict[str, Any] = {
         "ok": False,
@@ -170,11 +140,11 @@ def pair(
         "hint": "",
     }
 
-    def done(label: str, gen: str = "") -> None:
-        steps.append({"label": label, "ok": True, "detail": gen})
+    def done(label: str, detail: str = "") -> None:
+        steps.append({"label": label, "ok": True, "detail": detail})
 
-    def fail(label: str, error: str, gen: str = "") -> dict[str, Any]:
-        steps.append({"label": label, "ok": False, "detail": gen})
+    def fail(label: str, error: str, detail: str = "") -> dict[str, Any]:
+        steps.append({"label": label, "ok": False, "detail": detail})
         result["error"] = error
         return result
 
@@ -224,7 +194,7 @@ def pair(
         return fail("登录机器人", "SSH 登录名或密码不正确，请重新输入")
     except (TimeoutError, OSError) as exc:
         return fail("连接机器人", f"连不上 {host}:{port}", str(exc)[:120])
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return fail("连接机器人", str(exc)[:160])
 
     result["fingerprint"] = policy.seen
@@ -235,71 +205,38 @@ def pair(
         if code != 0:
             return fail("准备目录", _brief(err) or f"mkdir 返回 {code}")
         home = _run(client, "printf %s \"$HOME\"")[1].strip() or f"/home/{user}"
-        token_path = posixpath.join(home, f"{LINK_DIR}/token")
+        required = ("install.sh", "offline_install.py", "requirements.txt")
+        check = " && ".join(f"test -f ~/{LINK_DIR}/{name}" for name in required)
+        if _run(client, check)[0] != 0:
+            result["hint"] = "先点「一键配置机器人」同步完整程序，再重试接入。"
+            return fail("检查机器人端程序", "机器人端安装文件不完整")
 
-        # 用 SFTP 写，令牌不会出现在远端进程参数里（printf 方式会短暂可见）
-        sftp = client.open_sftp()
-        try:
-            with sftp.file(token_path, "wb") as fh:
-                fh.write(token.encode("utf-8"))
-            sftp.chmod(token_path, 0o600)
-        finally:
-            sftp.close()
-        done("写入访问令牌", f"{token_path}（600，{len(token)} 位）")
-
-        install = f"~/{INSTALL_REL}"
-        exists_code, _, _ = _run(client, f"test -f {install}")
-        if exists_code != 0:
-            result["hint"] = ("机器人上还没有语音服务：先点「一键配置机器人」补齐机器人端程序，"
-                          "再重试接入")
-            return fail("安装语音服务", f"机器人上没有 {install}")
-
-        # 一键接入也可能碰上"程序在位、依赖没装"的机器人，
-        # 这里顺手补一次。机器人端还是旧程序、没有 offline_install.py 时跳过并说明，
-        # 不阻断接入 —— 旧程序本来也不依赖这一步。
-        script = posixpath.join(home, f"{LINK_DIR}/offline_install.py")
-        if _run(client, f"test -f {shlex.quote(script)}")[0] == 0:
-            dep_ok, dep_detail = ensure_dependency(client, home)
-            if dep_ok:
-                done("机器人端依赖", dep_detail)
-            else:
-                return fail("机器人端依赖", "依赖没装成", dep_detail)
-        else:
-            done("机器人端依赖", "机器人端程序是旧版，跳过（点「一键配置机器人」会补齐）")
+        dep_ok, dep_detail = ensure_dependency(client, home)
+        if not dep_ok:
+            return fail("机器人端依赖", "依赖没装成", dep_detail)
+        done("机器人端依赖", dep_detail)
 
         # 裸机没登录过时 /run/user/<uid> 不存在，systemctl --user 连不上 bus。
         # 先开 Linger 再装服务；失败不阻断（install.sh 会给出具体错误）。
         linger_ok, linger_detail = _ensure_linger(client, user, password)
         done("后台常驻（Linger）" if linger_ok else "后台常驻（Linger，未成功）", linger_detail)
 
-        if lan:
-            # 根证书先落地：install.sh 看到 root.crt 才会给 unit 加 SSL_CERT_FILE
-            ca_remote = _push_ca(client, home)
-            done("推送根证书", ca_remote or "没找到控制台的根证书，跳过")
-
-        # 非交互 SSH 默认没有 XDG_RUNTIME_DIR，systemctl --user 会连不上 bus
-        # 顺手把动作话题按机器人编号写好，省得换机后动作全超时
-        cmd = _install_cmd(install, ws_url, lan,
-                           gateway_topic_for(serial_from_host(host))
-                           if serial_from_host(host) else "")
-        code, out, err = _run(client, cmd, timeout=timeout,
-                              stdin_text=f"{password}\n" if lan else "")
+        serial = serial_from_host(host)
+        code, out, err = _install_voice_service(
+            client, home, ws_url, lan, gateway_topic_for(serial) if serial else "",
+            password, timeout, done, token=token,
+        )
         if code != 0:
             return fail("安装语音服务", _brief(err) or _brief(out) or f"install.sh 返回 {code}")
 
-        active_code, active_out, _ = _run(client, "systemctl --user is-active voice-agent")
+        _, active_out, _ = _run(client, VOICE_ACTIVE)
         active = active_out.strip() == "active"
         result["active"] = active
         if not active:
             return fail("启动语音服务", f"服务状态：{active_out.strip() or '未知'}")
         done("安装并启动服务", "语音服务已启动")
 
-        _, logs, _ = _run(
-            client,
-            "export XDG_RUNTIME_DIR=/run/user/$(id -u); "
-            "journalctl --user -u voice-agent --since '90 seconds ago' --no-pager "
-            "2>/dev/null | tail -40",
-        )
+        _, logs, _ = _run(client, VOICE_JOURNAL)
         result["log"] = _brief(logs, 900)
         connected = "已连接控制台" in logs
         result["connected"] = connected
@@ -315,12 +252,15 @@ def pair(
         if not connected:
             result["hint"] = "看下方日志：若是 403，说明控制台里的令牌和刚写入的不一致，先轮换再接入。"
         return result
-    except Exception as exc:  # noqa: BLE001
+    except RobotError as exc:
+        result["hint"] = exc.hint
+        return fail("配置机器人链路", str(exc))
+    except Exception as exc:
         return fail("执行接入", str(exc)[:160])
     finally:
         try:
             client.close()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
@@ -342,15 +282,9 @@ def session(
     expected_fingerprint: str = "",
     timeout: float = 8.0,
 ):
-    """开一条受控 SSH 会话，yield (client, 本次看到的主机指纹)。
-
-    新增：接入机器人与改服务地址都要连机器人，把连接 +
-    指纹校验这段收在一处。语义与 pair() 里的那段完全一致：
-      * 指纹不符 → 抛 RobotError，密码不会发出去；
-      * 认证失败 / 连不上 → 抛 RobotError，文案直接能给人看。
-    """
+    """为一次机器人运维操作建立校验主机指纹的 SSH 会话。"""
     if not available():
-        raise RobotError("控制台环境缺 paramiko", "在 voice_console 环境执行：pip install paramiko")
+        raise RobotError("缺少 SSH 依赖 paramiko", "请在控制台的 Python 环境中安装 paramiko。")
     problem = validate_host(host)
     if problem:
         raise RobotError(problem)
@@ -363,7 +297,7 @@ def session(
     if not USER_RE.match(user or ""):
         raise RobotError("用户名只能是小写字母、数字、下划线、连字符")
     if not password:
-        raise RobotError("SSH 密码为空", "填一次就行，勾选「记住」下次不用再输。")
+        raise RobotError("SSH 密码为空", "请在控制台填写机器人登录密码。")
 
     import paramiko
 
@@ -378,22 +312,22 @@ def session(
         )
     except FingerprintMismatch as exc:
         raise RobotError(
-            "主机指纹变了，已中止",
-            f"上次记录 {exc.expected}，这次是 {exc.seen}。换过机器就清掉 "
-            "data/config.json 里的 robot.ssh_fingerprint；没换过则可能是中间人，先查网络。",
+            "SSH 主机指纹不匹配，连接已中止",
+            f"已记录 {exc.expected}，本次返回 {exc.seen}。请核实机器人身份；"
+            "仅在确认设备已更换后清除 data/config.json 中的 robot.ssh_fingerprint。",
         )
     except paramiko.AuthenticationException:
         raise RobotError("SSH 登录名或密码不正确，请重新输入")
     except (TimeoutError, OSError) as exc:
-        raise RobotError(f"连不上 {host}:{value}", str(exc)[:120])
-    except Exception as exc:  # noqa: BLE001
+        raise RobotError(f"无法连接机器人 {host}:{value}", str(exc)[:120])
+    except Exception as exc:
         raise RobotError(str(exc)[:160])
     try:
         yield client, policy.seen
     finally:
         try:
             client.close()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
@@ -401,12 +335,7 @@ WS_RE = re.compile(r"^wss?://[A-Za-z0-9](?:[A-Za-z0-9._-]*)(?::\d{1,5})?(?:/[A-Z
 
 
 def lan_ip_arg(lan_ip: str) -> tuple[str, str]:
-    """校验要传给 install.sh --ip 的地址，返回 (地址, 错误文案)。
-
-    这个值会拼进远端命令行，除了 shlex.quote 之外再加一道格式检查：
-    只收 IPv4 点分十进制，别的（空、域名、带空格的东西）一律挡在本地。
-    空串是合法输入 —— 表示"不碰机器人 /etc/hosts"，明文链路就一直走这条。
-    """
+    """空地址保留机器人原有 hosts 记录。"""
     value = str(lan_ip or "").strip()
     if not value:
         return "", ""
@@ -419,23 +348,20 @@ def lan_ip_arg(lan_ip: str) -> tuple[str, str]:
     return value, ""
 
 
-def _install_cmd(install: str, url: str, lan_ip: str, gateway: str = "") -> str:
-    """拼远端 install.sh 调用：地址在前，--ip / --gateway 只在需要时追加。
-
-    非交互 SSH 默认没有 XDG_RUNTIME_DIR，systemctl --user 会连不上 bus。
-    gateway：动作话题里带机器人编号，换机器必须跟着换；空串表示不写，
-    由 agent.py 用 ros2 topic list 自动探测。
-    """
-    cmd = (
-        "export XDG_RUNTIME_DIR=/run/user/$(id -u); "
-        f"bash {install} {shlex.quote(url)}"
-    )
+def _install_cmd(install: str, url: str, lan_ip: str, gateway: str = "", *,
+                 ca_file: str = "", token_file: str = "") -> str:
+    """非交互 SSH 需要显式提供用户级 systemd 的运行目录。"""
+    install_env = ""
+    if ca_file:
+        install_env = f"ELF3_LAN_CA={shlex.quote(ca_file)} "
+    elif url.startswith("wss://") and not lan_ip:
+        install_env = "ELF3_PUBLIC_WSS=1 "
+    if token_file:
+        install_env += f"ELF3_LAN_TOKEN={shlex.quote(token_file)} "
+    cmd = USER_BUS + install_env + f"bash {install} {shlex.quote(url)}"
     if lan_ip:
-        # --sudo-stdin：写 /etc/hosts 要 root，而机器人往往没配免密 sudo。
-        # 密码由 _run 的 stdin_text 喂进去，不进命令行参数。
         cmd += f" --ip {shlex.quote(lan_ip)} --sudo-stdin"
     if gateway:
-        # install.sh 自己会用正则再校验一遍，这里再 quote 一次防参数注入
         cmd += f" --gateway {shlex.quote(gateway)}"
     return cmd
 
@@ -449,29 +375,76 @@ def local_ca() -> Path | None:
     return path if path.is_file() else None
 
 
-def _push_ca(client: Any, home: str) -> str:
-    """把根证书传到 ~/voice_link/root.crt，返回远端路径（失败给空串）。
-
-    agent 那边靠 SSL_CERT_FILE 只认这一张（install.sh 写进 unit）。传不过去就
-    返回空串，install.sh 会因为文件不存在而不写那一行 —— 宁可当作"没证书"，
-    也不要留一个指向空文件的变量。
-    """
+def local_ca_pem() -> str:
     ca = local_ca()
     if ca is None:
-        return ""
-    remote = posixpath.join(home, LINK_DIR, "root.crt")
+        raise RobotError("控制台尚未生成局域网根证书", "查看启动器的链路加密状态，待证书就绪后重试。")
     try:
-        payload = ca.read_bytes()
-        sftp = client.open_sftp()
-        try:
-            with sftp.file(remote, "wb") as fh:
-                fh.write(payload)
-            sftp.chmod(remote, 0o644)
-        finally:
-            sftp.close()
-    except Exception:  # noqa: BLE001
-        return ""
+        # 重新编码为单张公开证书，不把 PEM 文件里的其他内容带到机器人上。
+        payload = ca.read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----", payload):
+            raise ValueError("需要单张 PEM 证书")
+        payload = ssl.DER_cert_to_PEM_cert(ssl.PEM_cert_to_DER_cert(payload))
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=payload)
+    except (ValueError, OSError) as exc:
+        raise RobotError("控制台根证书无法读取或解析", "查看控制台加密服务日志后重试。") from exc
+
+    return payload
+
+
+def _push_ca(client: Any, home: str) -> str:
+    """仅传当前控制台的公开根证书，中断上传时旧证书仍可用。"""
+    payload = local_ca_pem()
+    # 两台电脑可能同时配对同一机器人；候选证书不能共用临时文件名。
+    remote = posixpath.join(home, LINK_DIR, f".root-{uuid4().hex}.crt")
+    try:
+        with client.open_sftp() as sftp:
+            try:
+                with sftp.file(remote, "wb") as stream:
+                    stream.write(payload.encode("ascii"))
+                sftp.chmod(remote, 0o644)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    sftp.remove(remote)
+                raise
+    except Exception as exc:
+        raise RobotError("无法将局域网根证书写入机器人", "检查 SSH 连接、程序目录权限和磁盘空间后重试。") from exc
     return remote
+
+
+def _install_voice_service(client: Any, home: str, url: str, lan_ip: str, gateway: str,
+                           password: str, timeout: float, done: Callable[[str, str], None], *,
+                           token: str | None = None, files_synced: bool = False) -> tuple[int, str, str]:
+    if url.startswith("wss://") and not files_synced:
+        # 已接入的机器人可能仍用只支持固定证书主机名的安装脚本。
+        try:
+            with client.open_sftp() as sftp:
+                _put_file(client, sftp, VOICE_DIR / "install.sh", posixpath.join(home, INSTALL_REL), 0o755)
+        except Exception as exc:
+            raise RobotError("无法同步机器人的语音服务安装脚本", "检查机器人安装目录的写权限后重试。") from exc
+    pending_ca = ""
+    pending_token = ""
+    try:
+        if lan_ip and url.startswith("wss://"):
+            pending_ca = _push_ca(client, home)
+            done("推送根证书", "已上传，安装服务前将校验证书与主机名")
+        if token is not None:
+            token_path = posixpath.join(home, LINK_DIR, "token")
+            if pending_ca:
+                pending_token = f"{token_path}.{uuid4().hex}.tmp"
+            if not _write_token(client, pending_token or token_path, token):
+                raise RobotError("写入访问令牌失败", "检查机器人安装目录的权限及可用空间。")
+            done("写入访问令牌", "已上传临时令牌，链路验证通过后生效" if pending_token else f"{token_path}（600）")
+        cmd = _install_cmd(f"~/{INSTALL_REL}", url, lan_ip, gateway, ca_file=pending_ca, token_file=pending_token)
+        return _run(client, cmd, timeout=timeout, stdin_text=f"{password}\n" if lan_ip else "")
+    finally:
+        if pending_ca or pending_token:
+            with contextlib.suppress(Exception):
+                with client.open_sftp() as sftp:
+                    for path in (pending_ca, pending_token):
+                        if path:
+                            with contextlib.suppress(FileNotFoundError):
+                                sftp.remove(path)
 
 
 def set_server(
@@ -485,23 +458,13 @@ def set_server(
     timeout: float = 40.0,
     lan_ip: str = "",
 ) -> dict[str, Any]:
-    """把机器人端服务的目标地址改成 ws_url 并重启。
-
-    换网络（局域网换了 IP / 公网域名变了）之后，机器人得知道往哪连。
-    这里复用机器人上现成的 install.sh：它本来就会重写 voice-agent.service
-    的 Environment=VOICE_SERVER 并 restart，令牌从 ~/voice_link/token 读，
-    不再重复一套 systemd 逻辑。
-
-    lan_ip：传了就让 install.sh 顺手把 /etc/hosts 里那行
-    "elf3-console.local → 电脑地址" 换掉。只有局域网 TLS 才需要 —— 证书 SAN
-    是主机名，机器人得解析得到它。空串时命令行与默认行为一字不差。
-    """
+    """复用机器人安装脚本更新服务地址，并保留已有令牌。"""
     steps: list[dict[str, Any]] = []
     result: dict[str, Any] = {"ok": False, "steps": steps, "error": "", "hint": "", "log": ""}
 
     url = str(ws_url or "").strip()
     if not url:
-        return {**result, "error": "还没有可用的连接地址"}
+        return {**result, "error": "未指定控制台连接地址"}
     if not WS_RE.match(url):
         return {**result, "error": "地址格式不正确（只接受 ws:// 或 wss:// 开头的连接地址）"}
     lan, problem = lan_ip_arg(lan_ip)
@@ -520,40 +483,27 @@ def set_server(
             if code != 0:
                 return {
                     **result,
-                    "error": f"机器人上没有 ~/{INSTALL_REL}",
-                    "hint": "先用「一键接入机器人」装好语音服务，再回来同步地址。",
+                    "error": f"机器人缺少安装脚本 ~/{INSTALL_REL}",
+                    "hint": "请在控制台使用「一键接入机器人」安装语音服务后重试。",
                 }
 
-            if lan:
-                # 先把根证书推过去：install.sh 只有在目录里看到 root.crt 才会给
-                # unit 加 SSL_CERT_FILE。放前面才能保证这次重启就用上。
-                ca_remote = _push_ca(client, _run(client, 'printf %s "$HOME"')[1].strip()
-                                     or f"/home/{user}")
-                done("推送根证书", ca_remote or "没找到控制台的根证书，跳过")
-
-            # 非交互 SSH 没有 XDG_RUNTIME_DIR，systemctl --user 会连不上 bus
-            # 同步地址时也把动作话题带上，避免把 provision 写好的
-            # VOICE_ROS_GATEWAY 冲掉（否则只能退到自动探测）。
-            gw = gateway_topic_for(serial_from_host(host)) if serial_from_host(host) else ""
-            cmd = _install_cmd(f"~/{INSTALL_REL}", url, lan, gw)
-            code, out, err = _run(client, cmd, timeout=timeout,
-                                  stdin_text=f"{password}\n" if lan else "")
+            home = _run(client, 'printf %s "$HOME"')[1].strip() or f"/home/{user}"
+            serial = serial_from_host(host)
+            code, out, err = _install_voice_service(
+                client, home, url, lan, gateway_topic_for(serial) if serial else "",
+                password, timeout, done,
+            )
             if code != 0:
                 return {**result, "error": _brief(err) or _brief(out) or f"install.sh 返回 {code}"}
             done("写入服务地址", "已同步到机器人" + ("（局域网加密地址）" if lan else ""))
 
-            _, active_out, _ = _run(client, "systemctl --user is-active voice-agent")
+            _, active_out, _ = _run(client, VOICE_ACTIVE)
             active = active_out.strip() == "active"
             if not active:
-                return {**result, "error": f"服务没起来：{active_out.strip() or '未知'}"}
+                return {**result, "error": f"机器人语音服务未启动，当前状态：{active_out.strip() or '未知'}"}
             done("重启语音服务", "语音服务已启动")
 
-            _, logs, _ = _run(
-                client,
-                "export XDG_RUNTIME_DIR=/run/user/$(id -u); "
-                "journalctl --user -u voice-agent --since '30 seconds ago' --no-pager "
-                "2>/dev/null | tail -20",
-            )
+            _, logs, _ = _run(client, VOICE_JOURNAL)
             result["log"] = _brief(logs, 700)
             result["connected"] = "已连接控制台" in logs
             done("校验连接", "日志里已出现「已连接控制台」" if result["connected"]
@@ -580,16 +530,7 @@ def validate(host: str, port: Any, user: str) -> str:
     return ""
 
 
-# ---------------------------------------------------------------------------
 # 一键配置机器人
-# ---------------------------------------------------------------------------
-# 和「一键接入」的区别：接入只写令牌 + 重装服务；配置把新机器人从"裸机"带到
-# "能跟控制台说话、能做动作、能显示表情"的完整状态：
-#   * 从登录名解析机器人编号（bxi@elf3-119.local → 119），推出动作话题；
-#   * 自动处理主机指纹（换机器时不再要求手改 config.json）；
-#   * 缺什么补什么：agent.py / install.sh / 表情桥 / udev 规则 / Linger；
-#   * 最后做一遍体检并把结果逐条回给前端。
-# 安全边界与 pair() 完全一致：只执行本文件里的固定命令，参数一律 quote。
 VOICE_DIR = Path(__file__).resolve().parent.parent / "robot_voice"
 
 SERIAL_RE = re.compile(r"^elf3-(\d{1,4})(?:\.local)?$", re.IGNORECASE)
@@ -605,8 +546,8 @@ VOICE_FILES: tuple[tuple[str, int], ...] = (
 )
 FACE_SCRIPTS = {".sh", ".py"}
 
-# 机器人端离线依赖。机器人在客户现场常常没有外网，缺 websockets 时
-# 以前只会在体检里点一颗红点，然后 agent 起不来。现在把 wheel 一起带上去装。
+# 机器人端离线依赖。客户现场常常没有外网，缺 websockets 时 agent 直接起不来，
+# 所以把 wheel 一起带上去装。
 VENDOR_DIR = VOICE_DIR / "vendor"
 ROBOT_REQ = VOICE_DIR / "requirements.txt"
 PY_MIN = (3, 10)  # websockets 16.1.1 的 Requires-Python 是 >=3.10，别往下放
@@ -633,11 +574,7 @@ def _python_ok(text: str) -> bool:
 
 
 def serial_from_host(host: str) -> str:
-    """从机器人地址里取编号：elf3-119.local → 119，取不到返回空串。
-
-    只认 elf3-<数字>(.local) 这一种形状。以前有人把 IP 填进来，也能靠
-    「最后一段数字」猜，但猜错就会把动作发到别的机器人上，所以这里不猜。
-    """
+    """只从 ELF3 主机名提取编号，IP 地址不足以确定动作话题。"""
     matched = SERIAL_RE.match(str(host or "").strip())
     return matched.group(1) if matched else ""
 
@@ -646,36 +583,41 @@ def gateway_topic_for(serial: str) -> str:
     return GATEWAY_FMT.format(serial=serial)
 
 
-def _put_file(sftp: Any, local: Path, remote: str, mode: int,
+def _put_file(client: Any, sftp: Any, local: Path, remote: str, mode: int,
               overwrite: bool = True) -> bool:
-    """上传一个文件，返回是否真的传了（内容大小相同视为已是最新）。"""
+    """返回是否上传了文件，现场专用资源可设置为仅补缺。"""
     try:
         st = sftp.stat(remote)
         if not overwrite:
             return False
-        if int(getattr(st, "st_size", 0) or 0) == local.stat().st_size:
-            return False
+        if st.st_size == local.stat().st_size:
+            with sftp.file(remote, "rb") as installed:
+                if installed.read() == local.read_bytes():
+                    return False
     except OSError:
         pass
-    sftp.put(str(local), remote)
+    pending = f"{remote}.{uuid4().hex}.tmp"
     try:
-        sftp.chmod(remote, mode)
-    except OSError:
-        pass
+        sftp.put(str(local), pending)
+        sftp.chmod(pending, mode)
+        # 原子替换，避免另一个 SSH 会话读到只上传了一半的脚本或离线包。
+        replace = "-f" if overwrite else "-n"
+        code, _, error = _run(client, f"mv {replace} -- {shlex.quote(pending)} {shlex.quote(remote)}")
+        if code:
+            raise OSError(_brief(error) or f"无法安装 {local.name}")
+    finally:
+        with contextlib.suppress(OSError):
+            sftp.remove(pending)
     return True
 
 
 def _upload_assets(client: Any, home: str) -> dict[str, int]:
-    """把包内的 robot_voice 资源补齐到机器人。
-
-    * ~/voice_link/*  每次覆盖（程序要跟着控制台走）；
-    * ~/elf3_face/*   **只补缺**，绝不覆盖 —— 那台机器上可能已经调过表情映射。
-    """
+    """同步发布包里的程序，保留现场定制的表情表与设备规则。"""
     counts = {"voice": 0, "face": 0, "face_kept": 0}
     link_dir = posixpath.join(home, LINK_DIR)
     face_dir = posixpath.join(home, "elf3_face")
-    # 程序目录里放 token（600）与根证书，目录本身也要收紧到 700 ——
-    # 以前只靠 pair() 里的 chmod，走「一键配置」首次建目录时是默认 755。
+    # 程序目录里放 token（600）与根证书，目录本身也要收紧到 700：
+    # 首次建目录默认是 755，只在 pair() 里 chmod 管不到这条路径。
     _run(client, f"mkdir -p {shlex.quote(link_dir)} {shlex.quote(face_dir)} && "
                  f"chmod 700 {shlex.quote(link_dir)}")
     sftp = client.open_sftp()
@@ -684,7 +626,7 @@ def _upload_assets(client: Any, home: str) -> dict[str, int]:
             src = VOICE_DIR / name
             if not src.is_file():
                 continue
-            if _put_file(sftp, src, posixpath.join(link_dir, name), mode):
+            if _put_file(client, sftp, src, posixpath.join(link_dir, name), mode):
                 counts["voice"] += 1
         face_src = VOICE_DIR / "face"
         if face_src.is_dir():
@@ -699,7 +641,8 @@ def _upload_assets(client: Any, home: str) -> dict[str, int]:
                 parent = posixpath.dirname(remote)
                 if parent and parent != face_dir:
                     _run(client, f"mkdir -p {shlex.quote(parent)}")
-                if _put_file(sftp, path, remote, mode, overwrite=False):
+                managed = path.suffix in FACE_SCRIPTS or path.suffix == ".service"
+                if _put_file(client, sftp, path, remote, mode, overwrite=managed):
                     counts["face"] += 1
                 else:
                     counts["face_kept"] += 1
@@ -709,10 +652,7 @@ def _upload_assets(client: Any, home: str) -> dict[str, int]:
 
 
 def _upload_vendor(client: Any, home: str) -> int:
-    """把 robot_voice/vendor 的 wheel 传到机器人 ~/voice_link/vendor。
-
-    overwrite=False：同名文件已在位就不再传（版本钉死了，重传没有意义）。
-    """
+    """机器人已保存同名 wheel 时跳过传输。"""
     if not VENDOR_DIR.is_dir():
         return 0
     wheels = sorted(VENDOR_DIR.glob("*.whl"))
@@ -724,7 +664,7 @@ def _upload_vendor(client: Any, home: str) -> int:
     sftp = client.open_sftp()
     try:
         for path in wheels:
-            if _put_file(sftp, path, posixpath.join(remote_dir, path.name), 0o644,
+            if _put_file(client, sftp, path, posixpath.join(remote_dir, path.name), 0o644,
                          overwrite=False):
                 sent += 1
     finally:
@@ -733,13 +673,7 @@ def _upload_vendor(client: Any, home: str) -> int:
 
 
 def ensure_dependency(client: Any, home: str, timeout: float = 300.0) -> tuple[bool, str]:
-    """确保机器人上装好 requirements.txt 里钉的包，**全程离线**。
-
-    以前体检只报「websockets 缺失」的红点，然后就卡在"服务起不来"——
-    客户现场的机器人没有外网，现场也没人能在机器人上 pip 装包。
-    现在把 wheel 传上去，由机器人本地的 offline_install.py 自己装
-    （pip --user 优先，pip 不可用就解压 wheel 到用户 site-packages）。
-    """
+    """通过随包 wheel 安装机器人依赖。"""
     script = posixpath.join(home, LINK_DIR, "offline_install.py")
     vendor_remote = posixpath.join(home, LINK_DIR, "vendor")
     req_remote = posixpath.join(home, LINK_DIR, "requirements.txt")
@@ -763,12 +697,9 @@ def ensure_dependency(client: Any, home: str, timeout: float = 300.0) -> tuple[b
     return False, detail or f"offline_install.py 返回 {code}"
 
 
-# 一次 SSH 把体检做完：每行 KEY=VALUE，解析在本地做，避免多次往返。
-# 体检还覆盖：pip 在不在、发行版/架构、arecord+aplay、声卡数量、音频组、
-# systemd --user、sudo 是否免密、家目录剩余空间、机器人端 agent 版本号。
-# 这些以前全靠"配完发现没声音"反推，现在配置时就能看见。
-# systemd --user、sudo 是否免密、家目录剩余空间、机器人端 agent 版本。
-# 这些以前全靠"配完发现没声音"反推，现在配置前就能看见。
+# 一次 SSH 把体检做完：每行 KEY=VALUE，本地解析，避免多次往返。
+# 覆盖 pip、发行版/架构、arecord+aplay、声卡数量、音频组、systemd --user、
+# sudo 是否免密、磁盘余量、agent 版本 —— 不在这里报，就只能等"配完没声音"。
 INSPECT_CMD = (
     "set +e; "
     "printf 'PY=%s\\n' \"$(python3 -c 'import sys;print(sys.version.split()[0])' 2>/dev/null || echo none)\"; "
@@ -813,20 +744,14 @@ def inspect(client: Any) -> dict[str, str]:
     return data
 
 
-def _sudo(client: Any, command: str, password: str, timeout: float = 90.0) -> tuple[int, str]:
+def _sudo(client: Any, command: str, password: str, timeout: float = 90.0) -> tuple[int, str, str]:
     """用 sudo 跑一条固定命令，密码走 stdin（不出现在 ps / 日志里）。"""
     return _run(client, f"sudo -S -p '' bash -c {shlex.quote(command)}",
                 timeout=timeout, stdin_text=f"{password}\n")
 
 
 def _ensure_linger(client: Any, user: str, password: str) -> tuple[bool, str]:
-    """确保用户级 systemd 在没人登录时也在跑（开机常驻）。
-
-    必须在装服务**之前**做：裸机第一次配置时，这个用户可能从开机起就没登录过，
-    /run/user/<uid> 根本不存在，install.sh 里的 `systemctl --user` 连 bus 都
-    连不上，整个安装直接失败。`loginctl enable-linger` 会让 systemd 在开机时
-    就把这个目录和用户实例拉起来 —— 顺带保证重启之后语音服务自己回来。
-    """
+    """启用 Linger，让用户级服务在无人登录时也能运行。"""
     _, out, _ = _run(client, f"loginctl show-user {shlex.quote(user)} -p Linger 2>/dev/null")
     if "Linger=yes" in (out or ""):
         return True, "已是 yes"
@@ -851,12 +776,7 @@ def provision(
     lan_ip: str = "",
     install_face: bool = True,
 ) -> dict[str, Any]:
-    """把一台同型号机器人配置到可用状态。
-
-    expected_fingerprint 传空串表示"这是新机器，先接受并记下指纹"——调用方
-    （app.py）只在主机地址与配置里不同的时候这样做；同一个地址指纹变了仍然
-    硬失败，那是中间人信号，不能自动放行。
-    """
+    """部署同型号机器人，保留每个步骤的结果供控制台显示。"""
     steps: list[dict[str, Any]] = []
     result: dict[str, Any] = {
         "ok": False, "steps": steps, "error": "", "hint": "", "log": "",
@@ -875,7 +795,7 @@ def provision(
         return {
             **result,
             "error": "登录名里没有机器人编号，无法确定动作话题",
-            "hint": "登录名要写成 用户名@elf3-<编号>.local（例如 bxi@elf3-82.local），"
+            "hint": "登录名要写成 用户名@elf3-<编号>.local，"
                     "编号就是机器人机身号。",
         }
     gateway = gateway_topic_for(serial)
@@ -892,7 +812,7 @@ def provision(
         return {**result, "error": problem}
     if not (VOICE_DIR / "agent.py").is_file():
         return {**result, "error": "安装包不完整（缺少机器人端程序），请重新解压完整安装包",
-                "hint": "打包不完整：重做一次 dist 目录（tools/build_dist.py）。"}
+                "hint": "请重新解压完整安装包，保留 robot_voice 目录。"}
 
     try:
         with session(host, port=port, user=user, password=password,
@@ -900,29 +820,17 @@ def provision(
             result["fingerprint"] = seen
             done("登录机器人", f"{user}@{host}:{port}")
 
-            # 1) 补齐机器人端程序与表情资源
-            counts = _upload_assets(client, _home(client))
+            home = _home(client)
+            counts = _upload_assets(client, home)
             detail = []
             if counts["voice"]:
                 detail.append(f"程序 {counts['voice']} 个")
             if counts["face"]:
                 detail.append(f"表情资源 {counts['face']} 个")
             if counts["face_kept"]:
-                detail.append(f"表情资源已存在 {counts['face_kept']} 个（未覆盖）")
+                detail.append(f"表情资源已在位 {counts['face_kept']} 个")
             done("同步机器人端文件", "、".join(detail) or "都已在位")
 
-            # 2) 令牌：SFTP 写，600，不进进程参数
-            home = _home(client)
-            token_path = posixpath.join(home, f"{LINK_DIR}/token")
-            if not _write_token(client, token_path, token):
-                note("写入访问令牌", f"{token_path} 写不进去（磁盘满 / 权限？）", False)
-                return {**result, "error": "写入访问令牌失败",
-                        "hint": "确认机器人磁盘没满、登录用户对安装目录有写权限。"}
-            done("写入访问令牌", f"{token_path}（600）")
-
-            # 3) 机器人端依赖：裸机没装 websockets 时在这里补齐。
-            #    必须在装服务之前 —— 服务起来了但 import 失败，日志只会给一行
-            #    ModuleNotFoundError，现场看不出是缺依赖。
             dep_ok, dep_detail = ensure_dependency(client, home)
             note("机器人端依赖", dep_detail, dep_ok)
             if not dep_ok:
@@ -930,48 +838,33 @@ def provision(
                         "hint": f"{dep_detail}；安装包里的 robot_voice/vendor 要在位"
                                 "（重做一次打包即可带上）。"}
 
-            # 4) 后台常驻：裸机没登录过时 /run/user/<uid> 不存在，服务根本装不上。
-            #    这一步要在装服务之前，失败也继续（install.sh 会给出更具体的错）。
             linger_ok, linger_detail = _ensure_linger(client, user, password)
             note("后台常驻（Linger）", linger_detail, linger_ok)
 
-            # 5) 根证书（局域网 TLS 才需要）
-            if lan:
-                ca_remote = _push_ca(client, home)
-                done("推送根证书", ca_remote or "没有找到控制台根证书，跳过")
-
-            # 6) 重装服务：地址 + 动作话题 + hosts 一起写
-            cmd = _install_cmd(f"~/{INSTALL_REL}", url, lan, gateway)
-            code, out, err = _run(client, cmd, timeout=90.0,
-                                  stdin_text=f"{password}\n" if lan else "")
+            code, out, err = _install_voice_service(
+                client, home, url, lan, gateway, password, 90.0, done, token=token, files_synced=True,
+            )
             if code != 0:
                 note("安装语音服务", _brief(err) or _brief(out) or f"install.sh 返回 {code}")
                 return {**result, "error": "安装语音服务失败",
                         "hint": "看上面的 install.sh 输出；常见原因是 sudo 密码与 SSH 密码不同。"}
             done("安装语音服务", f"{url} · {gateway}")
 
-            # 7) 体检
             info = inspect(client)
             result["checks"] = _checks(info, gateway)
             for item in result["checks"]:
                 steps.append({"label": item["label"], "ok": item["ok"],
                               "detail": item["detail"]})
 
-            # 8) 表情桥：资源已在，缺服务就装
             if install_face:
-                face_ok = _ensure_face(client, info, home, password, steps, done, note)
+                face_ok = _ensure_face(client, info, home, password, done, note,
+                                       files_changed=bool(counts["face"]))
                 result["face_installed"] = face_ok
 
-            # 9) 服务状态 + 连接日志
-            _, active_out, _ = _run(client, "systemctl --user is-active voice-agent")
+            _, active_out, _ = _run(client, VOICE_ACTIVE)
             active = active_out.strip() == "active"
             note("语音服务状态", active_out.strip() or "未知", active)
-            _, logs, _ = _run(
-                client,
-                "export XDG_RUNTIME_DIR=/run/user/$(id -u); "
-                "journalctl --user -u voice-agent --since '90 seconds ago' --no-pager "
-                "2>/dev/null | tail -30",
-            )
+            _, logs, _ = _run(client, VOICE_JOURNAL)
             result["log"] = _brief(logs, 900)
             connected = "已连接控制台" in logs
             result["connected"] = connected
@@ -988,7 +881,7 @@ def provision(
     except RobotError as exc:
         steps.append({"label": "配置机器人", "ok": False, "detail": str(exc)})
         return {**result, "error": str(exc), "hint": exc.hint}
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         steps.append({"label": "配置机器人", "ok": False, "detail": str(exc)[:160]})
         return {**result, "error": str(exc)[:160]}
 
@@ -1007,7 +900,7 @@ def _write_token(client: Any, remote: str, token: str) -> bool:
         finally:
             sftp.close()
         return True
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
 
 
@@ -1023,12 +916,7 @@ def local_agent_version() -> str:
 
 
 def _checks(info: dict[str, str], gateway: str) -> list[dict[str, Any]]:
-    """把体检结果翻译成人话。ok=False 的条目会显示成红点，但不中止流程。
-
-    把「能不能真的跑起来」的前提条件都列出来：解释器版本、录音放音
-    工具、声卡、音频组、systemd 用户实例、sudo 方式、磁盘余量、两端版本。
-    以前只报 Python/websockets 三项，剩下全靠现场试。
-    """
+    """把体检输出转换为控制台展示的检查项。"""
     py = info.get("PY", "none")
     ws = info.get("WS", "none")
     gw = info.get("GW", "0")
@@ -1087,7 +975,7 @@ def _checks(info: dict[str, str], gateway: str) -> list[dict[str, Any]]:
 
 
 def _ensure_face(client: Any, info: dict[str, str], home: str, password: str,
-                 steps: list[dict[str, Any]], done, note) -> bool:
+                 done, note, *, files_changed: bool) -> bool:
     """表情桥：服务没装就装，装了没起就重启；udev 规则缺了补上。"""
     face_home = posixpath.join(home, "elf3_face")
     if info.get("UDEV") != "yes":
@@ -1100,11 +988,13 @@ def _ensure_face(client: Any, info: dict[str, str], home: str, password: str,
 
     enabled = info.get("FACE_EN") == "enabled"
     active = info.get("FACE_ACT") == "active"
-    if enabled and active:
+    if enabled and active and not files_changed:
         done("表情桥服务", "elf3-face 已在运行")
         return True
 
-    code, out, _ = _sudo(client, f"cd {face_home} && bash install_service.sh", password, 120)
+    face_home_arg = shlex.quote(face_home)
+    code, out, _ = _sudo(client, f"cd {face_home_arg} && FACE_HOME={face_home_arg} bash install_service.sh",
+                         password, 120)
     if code == 0:
         done("表情桥服务", "已安装并启动（elf3-face）")
     else:

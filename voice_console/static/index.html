@@ -4,13 +4,12 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>实时语音控制台</title>
-<link rel="stylesheet" href="/static/style.css?v=52" />
+<link rel="stylesheet" href="/static/style.css?v=1.0" />
 </head>
 <body>
 <div class="app-bg" aria-hidden="true"></div>
 
 <div class="shell">
-  <!-- ============ 左侧：分组导航 ============ -->
   <aside class="rail">
     <div class="rail-brand">
       <span class="logo">
@@ -60,8 +59,6 @@
     </div>
     <p class="rail-meta">本地部署 · 配置保存在本机</p>
   </aside>
-
-  <!-- ============ 右侧：工作区 ============ -->
   <div class="workspace">
     <header class="topbar">
       <div class="topbar-left">
@@ -102,10 +99,8 @@
       </div>
 
       <div class="grid">
-        <!-- ---------- 主列：配置面板 ---------- -->
         <section class="card config-card">
           <div class="panes">
-            <!-- 语音模型 -->
             <div class="pane is-active" data-pane="model" role="tabpanel">
               <div class="pane-head">
                 <h2>模型与音色</h2>
@@ -121,8 +116,6 @@
                 <div class="fixed-grid" id="model-fixed"></div>
               </div>
             </div>
-
-            <!-- 唤醒与欢迎语 -->
             <div class="pane" data-pane="wake" role="tabpanel" hidden>
               <div class="pane-head">
                 <h2>唤醒与欢迎语</h2>
@@ -221,8 +214,6 @@
                 </div>
               </div>
             </div>
-
-            <!-- 地区与天气 -->
             <div class="pane" data-pane="region" role="tabpanel" hidden>
               <div class="pane-head">
                 <h2>地区与天气</h2>
@@ -298,8 +289,6 @@
                 <div class="weather-card" id="weather-now" hidden></div>
               </div>
             </div>
-
-            <!-- 人设与资料 -->
             <div class="pane" data-pane="persona" role="tabpanel" hidden>
               <div class="pane-head">
                 <h2>人设与资料</h2>
@@ -343,8 +332,6 @@
                 </div>
               </div>
             </div>
-
-            <!-- 音乐库 -->
             <div class="pane" data-pane="music" role="tabpanel" hidden>
               <div class="pane-head">
                 <h2>音乐库</h2>
@@ -414,15 +401,11 @@
                 <p class="hint">从曲库选择曲目；语音触发「跳舞」并通过安全确认后自动播放，其他动作不配乐</p>
               </div>
             </div>
-
-            <!-- 机器人链路 -->
             <div class="pane" data-pane="link" role="tabpanel" hidden>
               <div class="pane-head">
                 <h2>机器人链路</h2>
                 <p>管理机器人连接、地址与访问令牌</p>
               </div>
-
-              <!-- 当前连接机器人：同一网络里多台机器人共存时，只让一台响应语音 -->
               <div class="section robot-pick">
                 <div class="section-head">
                   <div class="section-title">
@@ -436,8 +419,6 @@
                 </div>
                 <p class="hint" id="robot-pick-hint">列表显示已连接本控制台的机器人；若未显示目标机器人，请确认其已完成接入配置</p>
               </div>
-
-              <!-- SSH 配置（保存 / 清空 / 测试）+ 接入方式与连接地址合并区 -->
               <div class="section link-hub">
                 <div class="section-head">
                   <div class="section-title">
@@ -445,8 +426,6 @@
                     <p>确认 SSH 信息后方可执行同步、配置等操作</p>
                   </div>
                 </div>
-
-                <!-- SSH 配置：登录名和密码填一次，下方功能按需取用，用完释放 -->
                 <div class="ssh-gate" id="ssh-gate">
                   <div class="ssh-gate-head">
                     <b>机器人 SSH 配置</b>
@@ -477,8 +456,6 @@
                     <button class="btn" id="btn-ssh-test" type="button">测试连接</button>
                   </div>
                 </div>
-
-                <!-- 接入方式与连接地址：合并展示，不区分先后 -->
                 <div class="hub-block">
                   <div class="hub-head">
                     <div class="hub-title">
@@ -529,15 +506,13 @@
                   <p class="hint pair-hint">首次配置机器人请点击「一键配置机器人」；更换网络或令牌请点击「一键接入机器人」</p>
                 </div>
               </div>
-
-              <!-- 链路加密 -->
               <div class="section">
                 <div class="section-head">
                   <div class="section-title">
                     <h3>链路加密</h3>
                     <p>机器人与控制台之间的加密连接</p>
                   </div>
-                  <span class="link-chip" id="tls-chip">未启用</span>
+                  <span class="link-chip" id="tls-chip">检测中</span>
                 </div>
                 <div class="conn-list">
                   <div class="conn-line">
@@ -555,8 +530,6 @@
                 </div>
                 <p class="hint" id="tls-hint">更换网络环境无需重新签发证书，证书到期后由系统自动补发</p>
               </div>
-
-              <!-- 机器人端信息：机器人上报的音频设备与程序版本 -->
               <div class="section">
                 <div class="section-head">
                   <div class="section-title">
@@ -569,8 +542,6 @@
             </div>
           </div>
         </section>
-
-        <!-- ---------- 侧列：实时对话 / 运行日志 ---------- -->
         <aside class="side">
           <section class="card chat-card">
             <div class="card-head">
@@ -602,8 +573,6 @@
     </main>
   </div>
 </div>
-
-<!-- 正在播放：音乐/演唱期间常驻，进度与停止都在这里 -->
 <div class="musicbar" id="musicbar" hidden>
   <span class="mb-disc" aria-hidden="true"><i></i></span>
   <div class="mb-info">
@@ -614,8 +583,6 @@
   <span class="mb-time" id="mb-time">0:00</span>
   <button class="mb-stop" id="mb-stop" type="button">停止</button>
 </div>
-
-<!-- 底部固定语音波形条：语音开启时常驻屏幕下方，看到波形就知道语音在运行 -->
 <div class="voicebar" id="voicebar" hidden>
   <canvas id="vb-wave" width="220" height="46"></canvas>
   <div class="vb-info">
@@ -626,14 +593,10 @@
 </div>
 
 <div class="toast" id="toast" hidden></div>
-
-<!-- 模型切换流程弹窗：保存配置且模型/音色变化时出现，带耗时预估，一键自动完成全部步骤 -->
 <div class="modal-mask" id="switch-mask" hidden>
   <div class="modal">
     <h3 id="switch-title">切换模型</h3>
     <p class="hint" id="switch-desc">切换需要重建会话、重新生成欢迎语，由系统自动完成</p>
-
-    <!-- 切到不支持唱歌的模型时出现：先说清影响范围，别等点歌时才发现 -->
     <div class="switch-warn" id="switch-warn" hidden>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.6 21 19.4H3L12 4.6Z"/><path d="M12 10v4.3M12 17.1v.1"/></svg>
       <div class="switch-warn-body">
@@ -659,8 +622,6 @@
     </div>
   </div>
 </div>
-
-<!-- 一键接入 / 一键配置：不再输入 SSH，直接使用上方配置，这里只展示执行过程 -->
 <div class="modal-mask" id="pair-mask" hidden>
   <div class="modal">
     <h3 id="pair-title">一键接入机器人</h3>
@@ -672,8 +633,6 @@
     </div>
   </div>
 </div>
-
-<!-- 二次确认：轮换令牌 / 一键接入 / 一键配置 共用 -->
 <div class="modal-mask" id="confirm-mask" hidden>
   <div class="modal confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
     <h3 id="confirm-title">确认操作</h3>
@@ -684,8 +643,6 @@
     </div>
   </div>
 </div>
-
-<!-- 曲目信息：歌名 / 歌手，改完立刻作用于点歌匹配 -->
 <div class="modal-mask" id="music-edit-mask" hidden>
   <div class="modal">
     <h3>编辑曲目信息</h3>
@@ -705,8 +662,6 @@
     </div>
   </div>
 </div>
-
-<!-- 令牌验证：粘贴 / 清除 / 显示，随时可回启动器 -->
 <div class="login-mask" id="login-mask" hidden>
   <div class="login-grid" aria-hidden="true"></div>
   <div class="login-box" role="dialog" aria-modal="true" aria-labelledby="login-title">
@@ -737,8 +692,6 @@
 
     <button class="btn primary login-submit" id="login-btn" type="button">进入控制台</button>
     <div class="login-err" id="login-err" role="alert"></div>
-
-    <!-- 没拿到令牌时的快捷出口：直接落在启动器的「访问令牌」页（?view=token） -->
     <button class="login-token-help" id="login-token-help" type="button">
       <svg class="ico-key" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8.6" cy="12" r="3.6"/><path d="M12.2 12H20M17 12v3.2M14.6 12v2.4"/></svg>
       <span>查看访问令牌</span>
@@ -762,6 +715,6 @@
     document.title = "REJ " + ((e.reason && e.reason.message) || e.reason);
   });
 </script>
-<script src="/static/app.js?v=52"></script>
+<script src="/static/app.js?v=1.0"></script>
 </body>
 </html>

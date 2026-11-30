@@ -1,6 +1,11 @@
 """Pure routing and non-blocking serial protocol; no ROS or motor control."""
 import json
 
+RX_BUFFER_LIMIT = 8192
+PING_FAIL_LIMIT = 3
+MANUAL_HOLD_MIN = 0.1
+MANUAL_HOLD_MAX = 30.0
+
 
 def display_face(config, expression):
     """Translate a bridge-only composite preset to a firmware face."""
@@ -95,7 +100,7 @@ class Router:
             return False
         self.resolve(now)
         self.manual = name
-        self.manual_until = now + max(0.1, min(duration, 30.0))
+        self.manual_until = now + max(MANUAL_HOLD_MIN, min(duration, MANUAL_HOLD_MAX))
         self.manual_state = self.state
         return True
 
@@ -130,7 +135,7 @@ class Link:
             self.error = None
 
     def tick(self, now):
-        self.buffer = (self.buffer + self.port.drain())[-8192:]
+        self.buffer = (self.buffer + self.port.drain())[-RX_BUFFER_LIMIT:]
         while '\n' in self.buffer:
             line, self.buffer = self.buffer.split('\n', 1)
             line = line.strip()
@@ -156,7 +161,7 @@ class Link:
                 self.next_ping = now + self.heartbeat
                 if kind == 'ping':
                     self.ping_failures += 1
-                    if self.ping_failures >= 3:
+                    if self.ping_failures >= PING_FAIL_LIMIT:
                         self.confirmed = None
                         self.want(self.desired, force=True)
                 return

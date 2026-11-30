@@ -1,10 +1,3 @@
-/* 实时语音控制台
-   视觉语言：暖白纸感底色 + 白色卡片 + 发丝线 + 靛蓝单一强调（参考 Mercury 工作台）。
-   布局：左侧分组导航（配置分区）/ 中间配置卡片 / 右侧实时对话与日志常驻。
-   约束：所有 id 与 app.js 依赖的类名保持不变，只换皮与骨架。
-   模型卡只留名字；音色两档（男/女）+ 当前标记；人设与资料合并；
-         音乐库去掉重复路径与规则说明；登录页加"查看令牌"出口。 */
-
 :root {
   /* 纸面与墨色 */
   --paper: #fbfaf7;
@@ -407,7 +400,6 @@ b { font-weight: 600; }
    藏起来以后把这段留白补回到网格上，否则标题会贴住第一张卡片。 */
 .page-actions[hidden] + .grid { margin-top: 22px; }
 
-/* API 查询从灰色小链接改成带底色的按钮，页面上第一眼就能看到 */
 .btn.accent {
   background: var(--accent-tint);
   border-color: rgba(82, 102, 235, 0.42);
@@ -675,10 +667,8 @@ b { font-weight: 600; }
 .field.inline input { max-width: 110px; }
 /* 字段自带说明：紧跟输入框，不抢标签的位置 */
 .field-hint { margin-top: -1px; }
-/* 字段说明与操作按钮同一行 —— 说明在左、按钮在右。
-   以前 .key-tools 自己占一行靠右，说明在下一行靠左，中间空一大块。
-   这一行的高度与对齐方式写死 —— 说明有没有、按钮一个还是两个，
-   整块都是 24px，左右切模型时下面的音色/语速区不会跟着上下跳。 */
+/* 字段说明在左、按钮在右，同一行。
+   高度写死 24px：说明有没有、按钮一个还是两个，下面的区块都不会上下跳。 */
 .field-foot {
   display: flex;
   align-items: center;
@@ -699,10 +689,8 @@ b { font-weight: 600; }
   100% { background: transparent; box-shadow: 0 0 0 4px rgba(82, 102, 235, 0); }
 }
 
-/* API Key 下面的一组小按钮（粘贴 / 清除），两个都靠右排一行。
-   两个按钮共用同一套盒模型 —— 高度、内边距、字号、字重都对齐，
-   只有颜色和边框不同。以前粘贴带 600 字重、清除是 400，加上各自的
-   align-self / margin-top，切模型时两个 pill 看起来不是一个尺寸。 */
+/* API Key 下面的粘贴 / 清除按钮。
+   两个共用同一套盒模型，只有颜色和边框不同，否则并排看着不一样大。 */
 .key-tools {
   display: flex;
   align-items: center;
@@ -741,8 +729,8 @@ b { font-weight: 600; }
 input[type="text"],
 input[type="password"],
 input[type="number"],
-/* 搜索框以前漏在这个列表外，浏览器按原生 searchfield 画了黑色内框
-   （点一下搜索就出现黑框）。补进来统一边框、底色和焦点环。 */
+/* 搜索框也要在这张列表里，否则浏览器按原生 searchfield 画黑色内框
+   （点一下搜索就出现黑框）。列进来统一边框、底色和焦点环。 */
 input[type="search"],
 textarea,
 select {
@@ -1274,7 +1262,7 @@ body.voice-on .page { padding-bottom: 118px; }
   color: #fff;
   font-size: 12px;
   /* 长提示按内容铺开，最多到视口两边各留 16px；
-     以前固定元素只按 left:50% 剩下的半屏算宽度，手机上会被挤成竖条。 */
+     只按 left:50% 剩下的半屏算宽度的话，手机上会被挤成竖条。 */
   width: max-content;
   max-width: calc(100vw - 32px);
   line-height: 1.6;
@@ -1386,7 +1374,7 @@ body.voice-on .page { padding-bottom: 118px; }
 /* Key 入口别再做成灰色小字，和「API 查询」同一套强调按钮 */
 .qa-key-btn { flex: none; }
 
-/* ---------------- 人设 ---------------- */
+/* ---------------- 人设与业务资料 ---------------- */
 .persona-area {
   position: relative;
   margin-top: 14px;
@@ -1464,7 +1452,7 @@ body.voice-on .page { padding-bottom: 118px; }
 .switch-steps .step.fail { color: var(--danger); }
 .switch-steps .step.fail::before { content: "✗ "; }
 
-/* ---------------- 一键接入 / 一键配置 ---------------- */
+/* ---------------- 一键接入 / 一键配置：只展示执行过程 ---------------- */
 .pair-note {
   margin: 12px 0 0;
   font-size: 11.5px;
@@ -1623,8 +1611,6 @@ body.voice-on .page { padding-bottom: 118px; }
 .token-tool.on .eye-open { display: none; }
 .token-tool.on .eye-off { display: block; }
 
-/* 进入控制台：从胶囊改成方圆，跟启动器「打开控制台」同一套圆角，
-   两处主按钮不再一个圆一个方。 */
 .login-submit { width: 100%; height: 46px; margin-top: 16px; font-size: 13.5px; border-radius: var(--r-in); }
 /* 错误行只在有内容时占位：空着也留 18px，会把下面那颗按钮推得老远 */
 .login-err { margin-top: 8px; font-size: 11.5px; color: var(--danger); }
@@ -1729,8 +1715,8 @@ body.voice-on .page { padding-bottom: 118px; }
 @media (max-width: 1000px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
   /* 分屏后左栏变横条，分区导航**单独占一行**并自己换行。
-     以前品牌 / 导航 / 返回按钮挤在同一行，.nav 里的按钮不肯收缩、又没人裁切，
-     直接盖到「返回启动器」上面——看起来就是重叠、串位。 */
+     挤在同一行的话，品牌 / 导航 / 返回按钮谁也不肯收缩、又没人裁切，
+     导航直接盖到「返回启动器」上面，看起来就是重叠、串位。 */
   .rail {
     position: static;
     height: auto;
@@ -2096,8 +2082,8 @@ body.music-on.voice-on .page { padding-bottom: 196px; }
   gap: 12px;
   margin-top: 16px;
 }
-/* 更新时间单独一行，和上面那排按钮拉开距离。
-   以前 margin 为 0，紧贴按钮下沿，看着像按钮的附属小字。 */
+/* 更新时间单独一行，和上面那排按钮拉开距离：
+   margin 为 0 时紧贴按钮下沿，看着像按钮的附属小字。 */
 #region-updated {
   margin-top: 9px;
 }

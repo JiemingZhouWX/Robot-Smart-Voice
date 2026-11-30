@@ -1,16 +1,4 @@
-"""切换模型 / 语音的耗时预估。
-
-为什么要单独一层：界面上"正在用新音色重新生成欢迎语（约 10~20 秒）"是写死的
-经验值，现场网络好时 6 秒就完了，网络差时能到 30 秒，用户只能干等。
-这里做两件事：
-
-  1. estimate()  在弹窗弹出**之前**就把这次切换拆成几步、各估多少秒，
-                 用历史实测中位数校准（样本存在 data/switch_stats.json）；
-  2. record()    每次真正切换完把总耗时、欢迎语耗时、握手耗时记下来，
-                 下一次估得更准。
-
-估算只依赖配置差异与运行时状态，不产生任何副作用，可以直接在离线探针里跑。
-"""
+"""根据本机实测记录估计模型与音色的切换耗时。"""
 
 from __future__ import annotations
 
@@ -29,10 +17,10 @@ STATS_PATH = DATA_DIR / "switch_stats.json"
 MAX_SAMPLES = 40
 
 # 没有历史样本时的经验值（秒）
-SAVE_S = 0.4              # 写配置 + 前端刷新
-END_SESSION_S = 0.6       # 结束当前会话
-GREETING_S = 11.0         # 云端合成一句欢迎语（实测 6~20 秒）
-CONNECT_S = 2.4           # 重新建立实时语音会话
+SAVE_S = 0.4
+END_SESSION_S = 0.6
+GREETING_S = 11.0         # 云端合成一句欢迎语，实测 6~20 秒
+CONNECT_S = 2.4
 
 _lock = threading.Lock()
 
@@ -54,7 +42,7 @@ def samples() -> list[dict[str, Any]]:
 
 
 def record(sample: dict[str, Any]) -> None:
-    """记一条实测样本（只在 /api/models/apply 成功后调用）。"""
+    """记一条实测样本，只在 /api/models/apply 成功后调用。"""
     item = {"ts": time.strftime("%Y-%m-%d %H:%M:%S")}
     for key in ("total_ms", "greeting_ms", "connect_ms"):
         try:
@@ -87,12 +75,7 @@ def _median(values: list[float], default: float) -> tuple[float, int]:
 def estimate(*, provider_changed: bool, voice_changed: bool,
              persona_changed: bool, live: bool, greet_enabled: bool,
              has_key: bool) -> dict[str, Any]:
-    """把一次切换拆成若干步，给出总耗时与区间。
-
-    live          = 当前真的在对话（state == "live"），否则切换只影响下次唤醒
-    greet_enabled = 欢迎语开关；关掉就不用重新合成
-    has_key       = 新模型有没有 API Key；没有的话合成必然失败、不会真跑
-    """
+    """只计入本次切换实际需要的步骤。"""
     rows = samples()
     greet_values = [float(r.get("greeting_ms") or 0) / 1000.0
                     for r in rows if r.get("greeting")]
@@ -113,8 +96,7 @@ def estimate(*, provider_changed: bool, voice_changed: bool,
             "hint": "正在对话，先把旧会话收掉",
         })
 
-    need_greeting = (provider_changed or voice_changed) and greet_enabled and has_key
-    if need_greeting:
+    if (provider_changed or voice_changed) and greet_enabled and has_key:
         parts.append({
             "label": "重新生成欢迎语",
             "seconds": greet_s,
@@ -122,8 +104,8 @@ def estimate(*, provider_changed: bool, voice_changed: bool,
         })
 
     if live:
-        # 重建会话是后台发起的（apply 立刻返回），用户不用盯着弹窗等它，
-        # 所以单独标成 background：进度条按 blocking 走，总时长仍算进去
+        # 重建会话是后台发起的，不挡弹窗，所以单独标 background：
+        # 进度条按 blocking 走，总时长仍然算进去
         parts.append({
             "label": "用新配置重建会话",
             "seconds": connect_s,
@@ -134,7 +116,6 @@ def estimate(*, provider_changed: bool, voice_changed: bool,
     total = round(sum(float(p["seconds"]) for p in parts), 1)
     blocking = round(sum(float(p["seconds"]) for p in parts
                          if not p.get("background")), 1)
-    basis = "history" if (greet_n or connect_n) else "default"
     return {
         "ok": True,
         "seconds": total,
@@ -142,7 +123,7 @@ def estimate(*, provider_changed: bool, voice_changed: bool,
         "low": round(max(0.5, total * 0.75), 1),
         "high": round(total * 1.35 + 1.0, 1),
         "parts": parts,
-        "basis": basis,
+        "basis": "history" if (greet_n or connect_n) else "default",
         "samples": len(rows),
         "greeting_samples": greet_n,
         "connect_samples": connect_n,

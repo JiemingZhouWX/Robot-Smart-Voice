@@ -1,8 +1,4 @@
-"""实时语音模型工厂。
-
-安全约束：这里只构造"纯对话"会话，不注册任何工具/函数调用，
-因此模型没有任何途径触发机器人动作。
-"""
+"""只将控制台允许的语音参数传给实时会话。"""
 
 from __future__ import annotations
 
@@ -17,14 +13,10 @@ SESSION_CLASSES: dict[str, type[VoiceSession]] = {
     "qwen": QwenSession,
 }
 
-# 允许下发给模型的配置字段白名单。tools / enable_search 等敏感字段一律不透传。
-# 补上 enable_music —— doubao.py 读 self.cfg.get("enable_music", True)，
-# 而 self.cfg 是这里过滤后的 safe 字典；缺了它，models.doubao.enable_music=false
-# 永远被静默丢弃，"只说话不唱歌"的配置改了也不生效。
 ALLOWED_KEYS = {
     "api_key", "workspace_id", "region", "voice", "speed", "loudness",
-    "instructions", "speech_rate", "vad_mode", "silence_ms",
-    "enable_speech_emotion", "max_history_turns", "input_language",
+    "instructions", "speech_rate", "input_language",
+    # 漏了它 doubao.py 里 enable_music 永远是默认值，"只说话不唱歌"改了不生效
     "enable_music",
 }
 

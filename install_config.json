@@ -1,7 +1,7 @@
 {
-  "package": "elf3-voice-console-v8.3",
-  "console_version": "8.3",
-  "note": "路径都相对于打包文件夹根目录；换成别的盘符不用改这里。installer/install.py 会读它，并用 voice_console/app.py 的 CONSOLE_VERSION 交叉校验。基座默认只用包内 Miniconda（python.prefer_bundled=true），电脑自带的 Python / Anaconda 一律不碰；Miniconda 用不了才退回借用本机已有的 3.11（只读借用，依赖装进独立 venv runtime/pyenv）。",
+  "package": "elf3-voice-console-v1.0",
+  "console_version": "1.0",
+  "note": "相对路径从安装包根目录解析。默认使用包内 Miniconda，不能使用时再查找本机 Python 3.11。",
   "python": {
     "version": "3.11",
     "expect": "3.11.18",
@@ -9,19 +9,16 @@
     "prefer_bundled": true
   },
   "conda": {
-    "env": "robot_dev",
     "roots": [
-      "D:/anaconda3",
       "%USERPROFILE%/anaconda3",
       "%LOCALAPPDATA%/anaconda3",
-      "C:/ProgramData/anaconda3",
+      "%ProgramData%/anaconda3",
       "%USERPROFILE%/miniconda3",
-      "%LOCALAPPDATA%/miniconda3",
-      "D:/miniconda3"
+      "%LOCALAPPDATA%/miniconda3"
     ],
     "auto_create_env": true,
-    "prefix": "runtime/conda311",
-    "version": "25.11.1"
+    "prefix": "runtime/conda-base",
+    "version": "26.9.4"
   },
   "miniconda": {
     "installer": "installer/miniconda/Miniconda3-py311_26.9.4-1-Windows-x86_64.exe",
@@ -56,6 +53,8 @@
     "sentencepiece",
     "pypinyin",
     "paramiko",
-    "httpx"
+    "httpx",
+    "pymupdf",
+    "docx"
   ]
 }

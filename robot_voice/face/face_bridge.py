@@ -14,6 +14,14 @@ from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import String
 from linkage_core import Router, Link, display_face, composite_text
 
+TICK_SEC = 0.05
+STATE_WARN_SEC = 10.0
+STATUS_PUBLISH_SEC = 1.0
+COMPOSITE_TEXT_SEC = 2.0
+SERIAL_READ_BYTES = 4096
+TEXT_MAX_CHARS = 200
+FACE_QOS_DEPTH = 10
+
 
 class SerialPort:
     def __init__(self, path, baud):
@@ -60,7 +68,7 @@ class SerialPort:
         if self.fd is None:
             return ''
         try:
-            return os.read(self.fd, 4096).decode('utf-8', 'replace')
+            return os.read(self.fd, SERIAL_READ_BYTES).decode('utf-8', 'replace')
         except BlockingIOError:
             return ''
         except OSError:
@@ -80,8 +88,9 @@ class FaceBridge(Node):
                         manual_hold_sec=5.0, composite_hold_sec=30.0)
         for key, value in defaults.items():
             self.declare_parameter(key, value)
-        p = lambda key: self.get_parameter(key).value
-        self.config = json.loads(Path(p('map_file')).read_text(encoding='utf-8'))
+        parameter = self.get_parameter
+
+        self.config = json.loads(Path(parameter('map_file').value).read_text(encoding='utf-8'))
         known = set(self.config['expressions'])
         invalid = set(self.config['state_map'].values()) - known
         if invalid or self.config['default_expression'] not in known:
@@ -95,12 +104,15 @@ class FaceBridge(Node):
                 raise ValueError('Invalid composite face for ' + name + ': ' + repr(face))
             if not isinstance(spec.get('text'), str) or not spec['text'].strip():
                 raise ValueError('Composite preset needs warning text: ' + name)
-        fallback = [s.strip() for s in p('topic_fallbacks').replace(',', ';').split(';') if s.strip()]
-        self.router = Router(self.config, p('topic'), fallback, p('state_timeout_sec'))
-        self.port = SerialPort(p('serial_port'), p('baud'))
-        self.link = Link(self.port, attempts=int(p('retry')), heartbeat=p('heartbeat_sec'))
-        self.manual_hold = float(p('manual_hold_sec'))
-        self.composite_hold = float(p('composite_hold_sec'))
+        fallback_topics = parameter('topic_fallbacks').value.replace(',', ';')
+        fallback = [topic.strip() for topic in fallback_topics.split(';') if topic.strip()]
+        primary_topic = parameter('topic').value
+        self.router = Router(self.config, primary_topic, fallback, parameter('state_timeout_sec').value)
+        self.port = SerialPort(parameter('serial_port').value, parameter('baud').value)
+        self.link = Link(self.port, attempts=int(parameter('retry').value),
+                         heartbeat=parameter('heartbeat_sec').value)
+        self.manual_hold = float(parameter('manual_hold_sec').value)
+        self.composite_hold = float(parameter('composite_hold_sec').value)
         self.last_state = None
         self.last_confirmed = None
         self.last_status = 0.0
@@ -110,21 +122,22 @@ class FaceBridge(Node):
         self.composite_text_due = 0.0
         self.subs = [self.create_subscription(String, topic,
                     lambda msg, t=topic: self.on_state(msg, t), qos_profile_sensor_data)
-                    for topic in dict.fromkeys([p('topic')] + fallback)]
-        self.subs += [self.create_subscription(String, '/head_face/set', self.on_set, 10),
-                      self.create_subscription(String, '/head_face/event', self.on_event, 10),
-                      self.create_subscription(String, '/head_face/msg', self.on_msg, 10)]
-        self.current = self.create_publisher(String, '/head_face/current', 10)
-        self.status = self.create_publisher(String, '/head_face/status', 10)
-        self.create_timer(0.05, self.tick)
-        self.get_logger().info('face bridge v2 ready; domain=' + str(os.getenv('ROS_DOMAIN_ID')))
+                    for topic in dict.fromkeys([primary_topic] + fallback)]
+        self.subs += [self.create_subscription(String, '/head_face/set', self.on_set, FACE_QOS_DEPTH),
+                      self.create_subscription(String, '/head_face/event', self.on_event, FACE_QOS_DEPTH),
+                      self.create_subscription(String, '/head_face/msg', self.on_msg, FACE_QOS_DEPTH)]
+        self.current = self.create_publisher(String, '/head_face/current', FACE_QOS_DEPTH)
+        self.status = self.create_publisher(String, '/head_face/status', FACE_QOS_DEPTH)
+        self.create_timer(TICK_SEC, self.tick)
+        self.get_logger().info('face bridge 1.0 ready; domain=' + str(os.getenv('ROS_DOMAIN_ID')))
 
     def on_state(self, msg, topic):
-        if not self.router.receive(msg.data, topic, time.monotonic()):
-            now = time.monotonic()
-            if now - self.last_warning > 10:
-                self.get_logger().warning('Invalid state message on ' + topic)
-                self.last_warning = now
+        if self.router.receive(msg.data, topic, time.monotonic()):
+            return
+        now = time.monotonic()
+        if now - self.last_warning > STATE_WARN_SEC:
+            self.get_logger().warning('Invalid state message on ' + topic)
+            self.last_warning = now
 
     def on_set(self, msg):
         expression = msg.data.strip()
@@ -144,7 +157,7 @@ class FaceBridge(Node):
 
     def on_msg(self, msg):
         # Latest text wins; serialize with FACE/PING rather than racing the UART.
-        self.text_pending = ''.join(c for c in msg.data if c >= ' ' and c != '\x7f')[:200]
+        self.text_pending = ''.join(c for c in msg.data if c >= ' ' and c != '\x7f')[:TEXT_MAX_CHARS]
 
     def tick(self):
         now = time.monotonic()
@@ -179,14 +192,14 @@ class FaceBridge(Node):
         self.link.tick(now)
         if composite and now >= self.composite_text_due and self.link.pending is None:
             self.text_pending = composite_text(self.config, expression)
-            self.composite_text_due = now + 2.0
+            self.composite_text_due = now + COMPOSITE_TEXT_SEC
         if self.text_pending is not None and self.link.pending is None:
             if self.port.write('MSG:' + self.text_pending + '\n'):
                 self.text_pending = None
         if self.link.confirmed != self.last_confirmed and self.link.confirmed is not None:
             self.last_confirmed = self.link.confirmed
             self.get_logger().info('ACK FACE:' + self.link.confirmed)
-        if now - self.last_status >= 1.0:
+        if now - self.last_status >= STATUS_PUBLISH_SEC:
             self.last_status = now
             if self.link.confirmed is not None:
                 self.current.publish(String(data=self.link.confirmed))
