@@ -317,11 +317,11 @@ def check_pack(cfg: dict[str, Any], *, report: bool = False) -> bool:
 
     mc = _miniconda_installer(cfg)
     if mc is None:
-        if detect_conda_roots(cfg):
+        if detect_conda_roots(cfg) or _local_python(cfg) is not None:
             warn("未找到随包 Miniconda，安装时将查找本机 Python 3.11。")
         else:
-            warn("未找到随包 Miniconda，也没发现本机 Python 3.11；继续安装会在准备解释器时"
-                 "失败，可把官方安装包放进 installer/miniconda 目录。")
+            warn("未找到随包 Miniconda，也没发现本机 Python 3.11；安装会在准备解释器时停下，"
+                 "需补齐 installer/miniconda 或设置 ELF3_PYTHON。")
     if report and good:
         log(f"已核对控制台版本 {ver}、页面文件及唤醒词资源。")
         log(f"已核对 {len(pins)} 项电脑端依赖的离线包及版本、机器人端离线依赖和脚本换行。")
@@ -331,11 +331,8 @@ def check_pack(cfg: dict[str, Any], *, report: bool = False) -> bool:
 
 
 def _conda_root_from(candidate: Path) -> Path | None:
-    """从 conda.exe / conda.bat 的位置向上回溯出 conda 根目录。"""
-    try:
-        current = candidate.parent if candidate.is_file() else candidate
-    except OSError:
-        return None
+    """conda.exe 在 Scripts 下、conda.bat 在 condabin 下，向上几级即根目录。"""
+    current = candidate.parent if candidate.is_file() else candidate
     for _ in range(4):
         if _conda_cmd(current) is not None:
             return current
@@ -346,7 +343,7 @@ def _conda_root_from(candidate: Path) -> Path | None:
 
 
 def _registry_conda_roots() -> list[Path]:
-    """Anaconda/Miniconda 安装时默认不写 PATH，但会在注册表登记 InstallPath。"""
+    """Anaconda 默认不写 PATH，但会在注册表登记 InstallPath。"""
     if os.name != "nt":
         return []
     try:
@@ -359,11 +356,13 @@ def _registry_conda_roots() -> list[Path]:
             base = winreg.OpenKey(hive, r"Software\Python\ContinuumAnalytics")
         except OSError:
             continue
-        for index in range(32):
+        index = 0
+        while True:
             try:
                 name = winreg.EnumKey(base, index)
             except OSError:
                 break
+            index += 1
             try:
                 with winreg.OpenKey(base, name) as key:
                     value, _ = winreg.QueryValueEx(key, "InstallPath")
@@ -375,8 +374,8 @@ def _registry_conda_roots() -> list[Path]:
     return found
 
 
-def _path_conda_roots() -> list[Path]:
-    """conda 常被装在非默认盘（如 D:\\anaconda3），固定几个目录不可能覆盖，按 PATH、环境变量、注册表反查。"""
+def _env_conda_roots() -> list[Path]:
+    """conda 也可能装在 D 盘，按环境变量和 PATH 上的 conda 反查根目录。"""
     found: list[Path] = []
     hints = [os.environ.get("CONDA_EXE", "").strip(),
              os.environ.get("CONDA_PREFIX", "").strip()]
@@ -386,9 +385,6 @@ def _path_conda_roots() -> list[Path]:
             continue
         root = _conda_root_from(Path(hint))
         if root is not None and root not in found:
-            found.append(root)
-    for root in _registry_conda_roots():
-        if root not in found:
             found.append(root)
     return found
 
@@ -404,7 +400,7 @@ def detect_conda_roots(cfg: dict[str, Any]) -> list[Path]:
                 or (path / "condabin" / "conda.bat").is_file()):
             if path not in found:
                 found.append(path)
-    for path in _path_conda_roots():
+    for path in _env_conda_roots() + _registry_conda_roots():
         if path not in found:
             found.append(path)
     for extra in (cfg["miniconda"].get("target") or "runtime/miniconda3",
@@ -412,16 +408,6 @@ def detect_conda_roots(cfg: dict[str, Any]) -> list[Path]:
         path = expand(extra)
         if (path / "python.exe").is_file() and path not in found:
             found.append(path)
-
-    want = str(cfg["python"].get("version") or "3.11")
-    for candidate in (sys.executable, shutil.which("python")):
-        if not candidate:
-            continue
-        python = Path(candidate)
-        if python.is_file() and py_version(python).startswith(want + "."):
-            parent = python.parent
-            if parent not in found:
-                found.append(parent)
     return found
 
 
@@ -461,6 +447,18 @@ def conda_create_env(cfg: dict[str, Any], root: Path, version: str) -> Path | No
     return python
 
 
+def _local_python(cfg: dict[str, Any]) -> tuple[Path, str] | None:
+    """当前解释器或 PATH 上的 python 版本对得上时直接借用，不改动系统环境。"""
+    want = str(cfg["python"].get("version") or "3.11")
+    for candidate in (sys.executable, shutil.which("python")):
+        if candidate:
+            python = Path(candidate)
+            ver = py_version(python)
+            if ver.startswith(want + "."):
+                return python, ver
+    return None
+
+
 def find_base_python(cfg: dict[str, Any]) -> tuple[Path | None, str]:
     """包内解释器不可用时，查找与离线 wheel 同一 Python 主次版本的环境。"""
     want = str(cfg["python"].get("version") or "3.11")
@@ -479,18 +477,16 @@ def find_base_python(cfg: dict[str, Any]) -> tuple[Path | None, str]:
 
     roots = detect_conda_roots(cfg)
     for root in roots:
-        candidate = root / "python.exe"      # conda base、包内 Miniconda 或本机 Python
+        candidate = root / "python.exe"      # conda base / 包内 Miniconda
         if candidate.is_file():
             ver = py_version(candidate)
             if ver.startswith(want + "."):
-                return candidate, f"已有 Python 环境（{ver}）"
+                return candidate, f"conda base（{ver}）"
 
-    for candidate in (Path(sys.executable), shutil.which("python")):
-        if candidate:
-            python = Path(candidate)
-            ver = py_version(python)
-            if ver.startswith(want + "."):
-                return python, f"本机 Python（{ver}）"
+    local = _local_python(cfg)
+    if local is not None:
+        python, ver = local
+        return python, f"本机 Python（{ver}）"
 
     for root in roots:
         created = conda_create_env(cfg, root, want)
@@ -784,9 +780,9 @@ def main() -> int:
     section(2, total, f"准备 Python {want} 解释器")
     base, _ = _resolve_base(cfg)
     if base is None:
-        fail(f"没有可用的 Python {want}。三条任选一条：装入 Python {want}（或把官方 Miniconda "
-             f"放进 installer/miniconda）、将 ELF3_PYTHON 设置为本机 Python {want} 的完整路径，"
-             f"或把安装包解压到纯英文无空格路径后重试。")
+        fail(f"没有可用的 Python {want}。请安装 Python {want} 或把官方 Miniconda 放进 "
+             f"installer/miniconda（安装包需在纯英文无空格路径下），"
+             f"也可将 ELF3_PYTHON 设置为本机 Python {want} 解释器的完整路径。")
         return 1
     expect = str((cfg.get("python") or {}).get("expect") or "")
     actual = py_version(base)

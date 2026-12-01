@@ -33,12 +33,9 @@ if not defined PY (
     echo 未能安装 Python 运行环境，Miniconda 退出代码 %MC_RC%。
     if defined MC_LOG echo %LOG_LABEL%"%MC_LOG%"
   )
-  echo 没有找到可用的 Python 安装基座：本机 Python 3.10 及以上、Anaconda / Miniconda 均未命中。
-  echo 以下三条任选一条后重试：
-  echo   1. 把 Miniconda3-py311_*-Windows-x86_64.exe 放进 installer\miniconda 目录
-  echo   2. 安装 CPython 3.11 并加入 PATH
-  echo   3. 设置环境变量 ELF3_PYTHON 指向本机 Python 3.11 的完整路径
-  echo 安装包要放在纯英文、无空格的路径下，例如 D:\elf3-voice。
+  echo 没有可用的 Python 3.11：可把官方 Miniconda 放进 installer\miniconda 目录，
+  echo 或安装 CPython 3.11 并加入 PATH，或设置 ELF3_PYTHON 指向解释器完整路径。
+  echo 安装包需放在纯英文、无空格的路径下，例如 D:\elf3-voice。
   echo %CLOSE_PROMPT%
   pause >nul
   exit /b 1
