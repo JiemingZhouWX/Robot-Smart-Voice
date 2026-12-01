@@ -330,6 +330,69 @@ def check_pack(cfg: dict[str, Any], *, report: bool = False) -> bool:
     return good
 
 
+def _conda_root_from(candidate: Path) -> Path | None:
+    """从 conda.exe / conda.bat 的位置向上回溯出 conda 根目录。"""
+    try:
+        current = candidate.parent if candidate.is_file() else candidate
+    except OSError:
+        return None
+    for _ in range(4):
+        if _conda_cmd(current) is not None:
+            return current
+        if current.parent == current:
+            break
+        current = current.parent
+    return None
+
+
+def _registry_conda_roots() -> list[Path]:
+    """Anaconda/Miniconda 安装时默认不写 PATH，但会在注册表登记 InstallPath。"""
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    found: list[Path] = []
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            base = winreg.OpenKey(hive, r"Software\Python\ContinuumAnalytics")
+        except OSError:
+            continue
+        for index in range(32):
+            try:
+                name = winreg.EnumKey(base, index)
+            except OSError:
+                break
+            try:
+                with winreg.OpenKey(base, name) as key:
+                    value, _ = winreg.QueryValueEx(key, "InstallPath")
+            except OSError:
+                continue
+            path = Path(str(value).strip().strip('"'))
+            if path.is_dir() and path not in found and _conda_cmd(path) is not None:
+                found.append(path)
+    return found
+
+
+def _path_conda_roots() -> list[Path]:
+    """conda 常被装在非默认盘（如 D:\\anaconda3），固定几个目录不可能覆盖，按 PATH、环境变量、注册表反查。"""
+    found: list[Path] = []
+    hints = [os.environ.get("CONDA_EXE", "").strip(),
+             os.environ.get("CONDA_PREFIX", "").strip()]
+    hints += [shutil.which(name) or "" for name in ("conda", "conda.exe", "conda.bat")]
+    for hint in hints:
+        if not hint:
+            continue
+        root = _conda_root_from(Path(hint))
+        if root is not None and root not in found:
+            found.append(root)
+    for root in _registry_conda_roots():
+        if root not in found:
+            found.append(root)
+    return found
+
+
 def detect_conda_roots(cfg: dict[str, Any]) -> list[Path]:
     found: list[Path] = []
     for root in cfg["conda"].get("roots") or []:
@@ -341,6 +404,9 @@ def detect_conda_roots(cfg: dict[str, Any]) -> list[Path]:
                 or (path / "condabin" / "conda.bat").is_file()):
             if path not in found:
                 found.append(path)
+    for path in _path_conda_roots():
+        if path not in found:
+            found.append(path)
     for extra in (cfg["miniconda"].get("target") or "runtime/miniconda3",
                   cfg["conda"].get("prefix") or "runtime/conda-base"):
         path = expand(extra)
