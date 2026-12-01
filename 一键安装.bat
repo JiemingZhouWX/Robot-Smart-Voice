@@ -11,7 +11,10 @@ cd /d "%~dp0"
 set "PY="
 set "MC_LOG="
 set "MC_RC="
+
 call :check_python "%CD%\runtime\miniconda3\python.exe"
+call :check_python "%CD%\runtime\conda-base\python.exe"
+call :check_python "%CD%\runtime\pyenv\Scripts\python.exe"
 if defined ELF3_PYTHON call :check_python "%ELF3_PYTHON%"
 for %%R in (
   "%USERPROFILE%\anaconda3"
@@ -20,16 +23,19 @@ for %%R in (
   "%USERPROFILE%\miniconda3"
   "%LOCALAPPDATA%\miniconda3"
 ) do if not defined PY call :check_python "%%~R\python.exe"
+
+if not defined PY for /f "delims=" %%C in ('where conda 2^>nul') do if not defined PY call :check_conda "%%~C"
 if not defined PY for %%I in (python.exe) do if not "%%~$PATH:I"=="" call :check_python "%%~$PATH:I"
 
 if not defined PY call :bootstrap_miniconda
 if not defined PY (
   if defined MC_RC (
-    echo 未能安装 Python 运行环境（Miniconda 退出代码 %MC_RC%）。
+    echo 未能安装 Python 运行环境，Miniconda 退出代码 %MC_RC%。
     if defined MC_LOG echo %LOG_LABEL%"%MC_LOG%"
-  ) else (
-    echo 缺少可用的 Python 环境。请确认 installer\miniconda 中的离线安装包完整，或安装 Python 3.11 后重试。
   )
+  echo 没有可用的 Python 3.11：可把官方 Miniconda 放进 installer\miniconda 目录，
+  echo 或安装 CPython 3.11 并加入 PATH，或设置 ELF3_PYTHON 指向解释器完整路径。
+  echo 安装包需放在纯英文、无空格的路径下，例如 D:\elf3-voice。
   echo %CLOSE_PROMPT%
   pause >nul
   exit /b 1
@@ -44,6 +50,11 @@ if not "%RC%"=="0" (
 echo %CLOSE_PROMPT%
 pause >nul
 exit /b %RC%
+
+:check_conda
+if defined PY exit /b 0
+for %%D in ("%~dp1.." "%~dp1..\..") do if not defined PY call :check_python "%%~fD\python.exe"
+exit /b 0
 
 :check_python
 if defined PY exit /b 0

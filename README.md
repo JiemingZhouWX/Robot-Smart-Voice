@@ -94,9 +94,13 @@ Robot (ELF3)                              本机 Windows
 
 ## 快速开始
 
-1. **准备 Python 基座**：仓库不含 Miniconda 安装包（单文件约 154 MB，超过 GitHub 限制）。二选一：
-   - 把 `Miniconda3-py311_*-Windows-x86_64.exe` 放进 `installer/miniconda/`；
-   - 或让本机已有 Anaconda / Miniconda，安装器会借用它建独立 venv。
+1. **准备 Python 基座**：仓库不含 Miniconda 安装包（单文件约 154 MB，超过 GitHub 限制）。下面三条满足任一条即可：
+   - 把 `Miniconda3-py311_*-Windows-x86_64.exe` 放进 `installer/miniconda/`，安装器会静默装到 `runtime/miniconda3`；
+   - 或让本机已有 Anaconda / Miniconda，安装器会借它的 base 建独立 venv；
+   - 或让本机 `PATH` 上有 CPython 3.11（3.10 / 3.12 不行，离线 wheel 是 cp311），安装器直接拿它建独立 venv。
+
+   三条都不满足时，安装会在第 2 步停下并提示缺 Python 3.11；整个过程不碰系统 Python 与 PATH。
+
 2. 把整个目录放到**纯英文、无空格**的路径下（例如 `D:\elf3-voice`），再双击 `一键安装.bat`。
 3. 安装器依次检查包完整性、准备 Python 3.11、建 `runtime/pyenv`、离线安装 38 个依赖、校验模块与版本、写入运行环境、同步机器人地址。
 4. 双击 `voice_console\打开控制台.bat`，浏览器打开启动器。
@@ -104,7 +108,13 @@ Robot (ELF3)                              本机 Windows
 6. 进入「语音模型」页填入豆包或通义千问的 API Key；在「人设与资料」页设置人设与业务资料。
 7. 进入「机器人链路」页，填机器人 SSH 地址与密码，点「一键配置机器人」。
 
-只看包完整不完整、不安装任何东西：
+只看包完整不完整、不安装任何东西（装之前就能跑，本机任意 Python 3.10 以上可用）：
+
+```bat
+python installer\install.py --check
+```
+
+装好之后复核包与依赖，用独立环境的解释器跑同一条命令：
 
 ```bat
 runtime\pyenv\Scripts\python.exe installer\install.py --check
@@ -187,7 +197,7 @@ journalctl --user -u voice-agent -f
 
 **换了电脑或 IP**：点一次「一键接入机器人」，它会重写机器人端地址并重启服务。
 
-**安装器提示缺少 Miniconda**：把官方安装包放进 `installer/miniconda/`，或先在本机安装 Anaconda / Miniconda 后重试。
+**安装器提示未找到随包 Miniconda**：这是提示，不是中断。安装器会继续找本机 Python 3.11（Anaconda / Miniconda 的 base，或 `PATH` 上的 CPython 3.11）。第 2 步仍报「没有可用的 Python 3.11」时，把官方安装包放进 `installer/miniconda/` 再试。
 
 **安装器提示路径不合格**：Miniconda 静默安装不接受空格、中文与 8.3 短路径，把目录移到 `D:\elf3-voice` 这类路径再试。
 
