@@ -320,8 +320,8 @@ def check_pack(cfg: dict[str, Any], *, report: bool = False) -> bool:
         if detect_conda_roots(cfg):
             warn("未找到随包 Miniconda，安装时将查找本机 Python 3.11。")
         else:
-            fail("缺少 Miniconda 安装程序，请补齐 installer/miniconda 目录。")
-            good = False
+            warn("未找到随包 Miniconda，也没发现本机 Python 3.11；继续安装会在准备解释器时"
+                 "失败，可把官方安装包放进 installer/miniconda 目录。")
     if report and good:
         log(f"已核对控制台版本 {ver}、页面文件及唤醒词资源。")
         log(f"已核对 {len(pins)} 项电脑端依赖的离线包及版本、机器人端离线依赖和脚本换行。")
@@ -346,6 +346,16 @@ def detect_conda_roots(cfg: dict[str, Any]) -> list[Path]:
         path = expand(extra)
         if (path / "python.exe").is_file() and path not in found:
             found.append(path)
+
+    want = str(cfg["python"].get("version") or "3.11")
+    for candidate in (sys.executable, shutil.which("python")):
+        if not candidate:
+            continue
+        python = Path(candidate)
+        if python.is_file() and py_version(python).startswith(want + "."):
+            parent = python.parent
+            if parent not in found:
+                found.append(parent)
     return found
 
 
@@ -403,11 +413,11 @@ def find_base_python(cfg: dict[str, Any]) -> tuple[Path | None, str]:
 
     roots = detect_conda_roots(cfg)
     for root in roots:
-        candidate = root / "python.exe"      # conda base / 包内 Miniconda
+        candidate = root / "python.exe"      # conda base、包内 Miniconda 或本机 Python
         if candidate.is_file():
             ver = py_version(candidate)
             if ver.startswith(want + "."):
-                return candidate, f"conda base（{ver}）"
+                return candidate, f"已有 Python 环境（{ver}）"
 
     for candidate in (Path(sys.executable), shutil.which("python")):
         if candidate:
@@ -708,8 +718,9 @@ def main() -> int:
     section(2, total, f"准备 Python {want} 解释器")
     base, _ = _resolve_base(cfg)
     if base is None:
-        fail(f"没有可用的 Python {want}。请将安装包解压到纯英文无空格路径，"
-             f"或将 ELF3_PYTHON 设置为本机 Python {want} 解释器的完整路径。")
+        fail(f"没有可用的 Python {want}。三条任选一条：装入 Python {want}（或把官方 Miniconda "
+             f"放进 installer/miniconda）、将 ELF3_PYTHON 设置为本机 Python {want} 的完整路径，"
+             f"或把安装包解压到纯英文无空格路径后重试。")
         return 1
     expect = str((cfg.get("python") or {}).get("expect") or "")
     actual = py_version(base)

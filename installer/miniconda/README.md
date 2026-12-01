@@ -2,7 +2,7 @@
 
 仓库不包含 Miniconda 安装程序：单文件约 154 MB，超过 GitHub 单文件 100 MB 的限制。
 
-使用「一键安装」且本机没有可借用的 Anaconda / Miniconda 时，把官方安装包放进本目录：
+使用「一键安装」且本机没有可借用的 Anaconda / Miniconda、`PATH` 上也没有 CPython 3.11 时，把官方安装包放进本目录：
 
 ```
 Miniconda3-py311_26.9.4-1-Windows-x86_64.exe
