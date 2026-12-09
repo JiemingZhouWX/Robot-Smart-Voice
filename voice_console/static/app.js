@@ -165,7 +165,7 @@ async function boot() {
   loadLink();
   /* 深链：#link 直接落到机器人链路分区（刷新后不回弹到语音模型） */
   const hashTab = (location.hash || "").replace("#", "").trim();
-  if (hashTab && $(`#config-tabs .subtab[data-tab="${hashTab}"]`)) {
+  if (hashTab && $(`#workbench-tabs .subtab[data-tab="${hashTab}"], #config-tabs .subtab[data-tab="${hashTab}"]`)) {
     activateConfigTab(hashTab);
   }
 
@@ -179,7 +179,6 @@ async function boot() {
 async function refreshRobotUrl() {
   const res = await api("/api/robot/url");
   if (res && res.lan) {
-
     $("#url-token").textContent =
       res.token_masked || (res.token_set ? "已配置（见启动器令牌页）" : "—");
   }
@@ -2729,11 +2728,6 @@ function escapeHtml(text) {
   return String(text).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 }
 
-/* 隧道 */
-/* 隧道开关并入「连接方式」——切到公网自动开启、切到局域网自动关闭，
-   界面上不再单独放「开启跨网隧道 / 关闭隧道」两颗按钮（/api/tunnel/* 保留给
-   启动器与脚本兜底）。 */
-
 $("#btn-rotate").onclick = async () => {
   const ok = await askConfirm("轮换后旧令牌立即作废，机器人会掉线，需要用新令牌重新接入");
   if (!ok) return;
@@ -2743,7 +2737,6 @@ $("#btn-rotate").onclick = async () => {
   if (btn) btn.disabled = false;
   if (res.ok) {
     /* 令牌值仍按掩码显示（完整值在启动器令牌页），这里只提示下一步动作 */
-
     await refreshRobotUrl();
     toast("令牌已轮换，请点击「一键接入机器人」把新令牌写入机器人");
   } else {
@@ -3246,11 +3239,23 @@ function replayPane(pane) {
 }
 
 function activateConfigTab(name) {
-  $$("#config-tabs .subtab").forEach((btn) => {
+  $$("#workbench-tabs .subtab, #config-tabs .subtab").forEach((btn) => {
     const on = btn.dataset.tab === name;
     btn.classList.toggle("is-active", on);
     btn.setAttribute("aria-selected", on ? "true" : "false");
   });
+  /* 工作台与设置页互斥 */
+  const isWorkbench = name === "workbench";
+  const workbench = $("#workbench");
+  const settingsView = $("#settings-view");
+  if (workbench) workbench.hidden = !isWorkbench;
+  if (settingsView) settingsView.hidden = isWorkbench;
+  if (isWorkbench) {
+    ["#chat", "#logs"].forEach((sel) => {
+      const box = $(sel);
+      if (box) box.scrollTop = box.scrollHeight;
+    });
+  }
   $$(".pane[data-pane]").forEach((pane) => {
     const on = pane.dataset.pane === name;
     pane.hidden = !on;
@@ -3264,7 +3269,7 @@ function activateConfigTab(name) {
   }
 }
 
-$$("#config-tabs .subtab").forEach((btn) => {
+$$("#workbench-tabs .subtab, #config-tabs .subtab").forEach((btn) => {
   btn.onclick = () => activateConfigTab(btn.dataset.tab);
 });
 

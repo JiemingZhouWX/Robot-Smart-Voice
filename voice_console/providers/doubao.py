@@ -138,7 +138,6 @@ class DoubaoSession(VoiceSession):
             })
             return
 
-
     async def speak_text(self, text: str) -> None:
         """通过当前音色直接播报，不创建对话轮次。"""
         clean = " ".join(str(text or "").split())[:200]

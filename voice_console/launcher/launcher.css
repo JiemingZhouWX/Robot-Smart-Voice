@@ -141,7 +141,15 @@ p { margin: 0; }
   stroke-linecap: round;
 }
 
-.brand-name { font-size: 14.5px; font-weight: 600; letter-spacing: -0.015em; white-space: nowrap; }
+.brand-name {
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .head-meta {
   font-size: 9.5px;
   letter-spacing: 0.16em;
@@ -970,7 +978,8 @@ body[data-phase="failed"] .ignite:hover { background: #f8e9d2; border-color: rgb
 
 /* ---------------- 响应式 ---------------- */
 @media (max-width: 520px) {
-  .site-head { height: 56px; padding: 0 18px; }
+  .site-head { height: 56px; padding: 0 16px; gap: 10px; }
+  .brand-name { font-size: 13.5px; }
   .stage { padding: 26px 18px 18px; }
   .stage-foot { padding: 6px 18px 22px; }
   .crumbs { margin-bottom: 22px; }
@@ -979,6 +988,10 @@ body[data-phase="failed"] .ignite:hover { background: #f8e9d2; border-color: rgb
   .copy span { display: none; }
   .copy { padding: 0 11px; }
   .steps li { padding: 10px 12px; }
+}
+
+@media (max-width: 360px) {
+  .head-meta { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
