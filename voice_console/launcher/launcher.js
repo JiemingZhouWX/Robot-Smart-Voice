@@ -77,7 +77,7 @@ const STATUS_POLL_STARTING_MS = 700;
 const STATUS_POLL_IDLE_MS = 4000;
 const STATUS_POLL_RETRY_MS = 2000;
 
-const STEP_ORDER = ["spawn", "ready", "token"];
+const STEP_ORDER = ["spawn", "token"];
 
 async function api(path, method = "GET", payload = null) {
   const res = await fetch(path, {
@@ -166,10 +166,12 @@ function renderPhase() {
 }
 
 function setSteps(steps, phase) {
-  const done = (key) => Boolean(steps && steps[key]);
+  const done = (key) =>
+    Boolean(steps && (key === "spawn" ? steps.ready : steps[key]));
   const firstUndone = STEP_ORDER.findIndex((key) => !done(key));
   STEP_ORDER.forEach((key, idx) => {
     const li = $(`[data-step="${key}"]`, $("#steps"));
+    if (!li) return;
     li.classList.toggle("done", done(key));
     li.classList.toggle("on", phase === "starting" && idx === firstUndone);
   });

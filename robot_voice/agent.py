@@ -274,7 +274,6 @@ class Capture:
 
 
 class Playback:
-
     # 空闲窗口稍长于 aplay 的 200 ms 缓冲，避免尾音尚未播完就恢复采音。
     DRAIN_IDLE_SEC = 0.25
 

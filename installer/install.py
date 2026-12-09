@@ -573,7 +573,6 @@ def ensure_venv(base: Path, cfg: dict[str, Any]) -> Path | None:
     return None
 
 
-
 def install_deps(python: Path, cfg: dict[str, Any]) -> bool:
     packages = expand(cfg.get("packages") or "installer/packages")
     req = expand(cfg.get("requirements") or "installer/requirements.lock.txt")

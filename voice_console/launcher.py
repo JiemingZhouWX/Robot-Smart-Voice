@@ -109,7 +109,6 @@ def console_url() -> str:
     return f"http://127.0.0.1:{console_port()}/"
 
 
-
 # 避免导入 app.py 时初始化音频和配置。
 _version_cache = {"mtime": -1.0, "value": LAUNCHER_VERSION}
 
@@ -950,7 +949,7 @@ def main() -> None:
         log(message)
         if sys.platform == "win32" and sys.stderr is None:
             import ctypes
-            ctypes.windll.user32.MessageBoxW(None, message, "实时语音控制台启动器", 0x10)
+            ctypes.windll.user32.MessageBoxW(None, message, "机器人智能语音交互与行为管理软件", 0x10)
         else:
             print(message, file=sys.stderr)
         raise SystemExit(1) from exc

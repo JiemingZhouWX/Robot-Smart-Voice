@@ -1376,8 +1376,8 @@ class Hub:
     async def _hush(self, hold_s: float = 0.0) -> None:
         """让机器人闭嘴，并在 hold_s 秒内不再播模型音频。
 
-            即使 hold_s=0 也留 0.25 秒闸门：cancel 生效前已经发出的几帧会顺着
-            管线流过来，不挡就会在播报前面冒半句模型的话。
+        即使 hold_s=0 也留 0.25 秒闸门：cancel 生效前已经发出的几帧会顺着
+        管线流过来，不挡就会在播报前面冒半句模型的话。
         """
         if self.session is not None:
             with contextlib.suppress(Exception):
@@ -1735,7 +1735,7 @@ class Hub:
     async def _send_stop(self, reason: str) -> bool:
         """下发停止：btn_1=1 让状态机从 dance 回到 normal。
 
-            quiet=True 给已经播过提示的调用方用，不再刷第二条对话事件。
+        quiet=True 给已经播过提示的调用方用，不再刷第二条对话事件。
         """
         stop = action_policy.STOP_ACTION
         self.action_seq += 1
@@ -1788,9 +1788,9 @@ class Hub:
                            prefix: str = "") -> float:
         """播报确认提示，返回估计时长（秒），0 表示没播。
 
-            缓存命中直接播；没命中且在会话里就用 speak_text（200~500ms 出声）；
-            都不行才退回机器人离线 TTS，同时后台合成落缓存。prefix 非空时按
-            两段拼接（问句先答「我会的」）。
+        缓存命中直接播；没命中且在会话里就用 speak_text（200~500ms 出声）；
+        都不行才退回机器人离线 TTS，同时后台合成落缓存。prefix 非空时按
+        两段拼接（问句先答「我会的」）。
         """
         if seq is not None and seq != self._prompt_seq:
             return 0.0
@@ -1804,7 +1804,7 @@ class Hub:
         provider_id, model_cfg, voice = self._model_identity()
         pcms = [greeting_mod.load_prompt(provider_id, voice, t) for t in segments]
         if any(pcm is None for pcm in pcms):
-            # 缓存没命中时先走模型播报（speak_text）——`say` 已经是哑的，
+            # 缓存没命中时先走模型播报（speak_text）——say 已经是哑的，
             # 还用它当首选就会出现"看到动作请求那行字、却什么都没听见"。
             if self.session is not None and self.state == "live":
                 played = await self._speak_local(
@@ -2050,10 +2050,10 @@ class Hub:
                            wait: bool = True, clear_gate: bool = False) -> float:
         """播报一句话（点歌 / 音乐场景），返回估计时长。
 
-            走 speak_text，音频从正常下行出声；会话不在线才退回 /tts/say。
-            播报期间上行换成静音，否则模型会把自己的话转写成用户输入——
-            播报词里有"唱歌"，不静音会连环触发点歌。clear_gate 只在"播报本身
-            就是模型音频"的路径上清闸，天气链路的闸门不受影响。
+        走 speak_text，音频从正常下行出声；会话不在线才退回 /tts/say。
+        播报期间上行换成静音，否则模型会把自己的话转写成用户输入——
+        播报词里有"唱歌"，不静音会连环触发点歌。clear_gate 只在"播报本身
+        就是模型音频"的路径上清闸，天气链路的闸门不受影响。
         """
         text = (text or "").strip()
         if not text or self.robot is None:
@@ -2697,7 +2697,7 @@ class Hub:
                             rate_mismatch = False
                     self.session = session
                     self.session_provider = provider_id
-                    # 新会话：采样率校验重新起算（A8）
+                    # 新会话：采样率校验重新起算
                     self._audio_rate_mismatch = rate_mismatch
                     self._audio_rate_warned = False
                 self._connecting = False
@@ -2722,7 +2722,7 @@ class Hub:
             self._last_user_activity = time.monotonic()
             self._first_text_seen = False
             self._asst_partial = ""
-            self._wake_retry_at = 0.0       # 成功即清掉失败重试时间点（B1）
+            self._wake_retry_at = 0.0       # 成功即清掉失败重试时间点
             self._flush_queue()
             self._pump = spawn(self._pump_audio(session), name="uplink")
             self.wake.reset()
@@ -3063,7 +3063,7 @@ class Hub:
                 self.session_voice = str(event.get("voice"))
             # 校验云端回执里的输出采样率。机器人端 aplay 固定
             # -r 24000，16 kHz 的流会"音调变高、语速变快"且没有任何报错。
-            # 只有回执**明确写了**别的数字才拦；取不到（None）不视为错误。
+            # 只有回执明确写了别的数字才拦；取不到（None）不视为错误。
             rate = event.get("rate")
             if rate is not None:
                 try:
@@ -3571,8 +3571,8 @@ async def api_models_estimate(request: Request) -> JSONResponse:
 async def api_models_apply(request: Request) -> JSONResponse:
     """保存配置并切换模型。
 
-        步骤：保存 → 结束旧会话 → 模型或音色变了就重新生成欢迎语（十几秒）
-        → 原本在对话中就立刻用新配置重建会话。
+    步骤：保存 → 结束旧会话 → 模型或音色变了就重新生成欢迎语（十几秒）
+    → 原本在对话中就立刻用新配置重建会话。
     """
     body = await _json_body(request)
     t0 = time.monotonic()          # 计时用：这次切换用户实际等了多久
@@ -4108,8 +4108,8 @@ async def api_toggle() -> JSONResponse:
 async def api_hands_free(request: Request) -> JSONResponse:
     """免唤醒开关。
 
-        打开时立刻建会话但不播欢迎语（免唤醒是"一直在对话"，每次都念反而吵）；
-        关闭时会话结束，回到等唤醒词。
+    打开时立刻建会话但不播欢迎语（免唤醒是"一直在对话"，每次都念反而吵）；
+    关闭时会话结束，回到等唤醒词。
     """
     try:
         body = await request.json()
@@ -4610,9 +4610,9 @@ async def api_link_mode(request: Request) -> JSONResponse:
 async def api_link_lan(request: Request) -> JSONResponse:
     """保存局域网地址，可选顺手同步到机器人。
 
-        登录名写回 robot.host / robot.ssh_user；密码留空表示沿用已存的；
-        电脑端 IP 恒为自动探测，端口跟随主服务。sync=true 时复用 SSH 改
-        机器人端 VOICE_SERVER 并重启服务。
+    登录名写回 robot.host / robot.ssh_user；密码留空表示沿用已存的；
+    电脑端 IP 恒为自动探测，端口跟随主服务。sync=true 时复用 SSH 改
+    机器人端 VOICE_SERVER 并重启服务。
     """
     body = await _json_body(request)
     pc_ip, problem = netlink.clean_ip(body.get("pc_ip"), allow_empty=True)
@@ -4916,8 +4916,6 @@ def lan_ip(force: bool = False, *, robot_host: str | None = None) -> str:
     ip = netlink.detect_pc_ip(robot_host) or "127.0.0.1"
     _LAN_CACHE.update(host=robot_host, ip=ip, ts=now)
     return ip
-
-
 
 
 def link_conf() -> dict[str, Any]:
